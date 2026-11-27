@@ -60,7 +60,7 @@ func (h *linuxSourceHost) recover(ctx context.Context) (string, error) {
 	digits, suffix := strings.CutSuffix(digits, "]")
 	_, numberErr := strconv.ParseUint(digits, 10, 64)
 	if !valid || !prefix || !suffix || numberErr != nil || !validBootID(oldBoot) {
-		return "", fmt.Errorf("%w: invalid journal namespace", fs.ErrInvalid)
+		return "", fmt.Errorf("%w: invalid journal namespace", ErrInvalid)
 	}
 	if oldBoot != strings.TrimSpace(string(boot)) {
 		return ns, h.removeJournal()
@@ -69,7 +69,7 @@ func (h *linuxSourceHost) recover(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("%w: journal belongs to another network namespace", ErrConflict)
 	}
 	if err = h.cleanup(ctx); err != nil {
-		return "", fmt.Errorf("transparent return recovery: %w", err)
+		return "", fmt.Errorf("recovery: %w", err)
 	}
 	return ns, nil
 }
@@ -80,7 +80,7 @@ func (h *linuxSourceHost) loadJournal(b []byte) error {
 		return err
 	}
 	if j.Config.StateDir != h.dir || j.Config.validateResources() != nil || len(j.Token) != 32 || j.Pending < 0 || j.Pending > len(j.Owned) {
-		return fmt.Errorf("%w: invalid transparent return owner journal", fs.ErrInvalid)
+		return fmt.Errorf("%w: invalid owner journal", ErrInvalid)
 	}
 	if _, err := hex.DecodeString(j.Token); err != nil {
 		return err
@@ -88,11 +88,11 @@ func (h *linuxSourceHost) loadJournal(b []byte) error {
 	h.setState(j)
 	for i, snapshot := range j.Owned {
 		if snapshot != "" && (!j.Config.wants(i) || !h.driver.owns(i, snapshot)) {
-			return fmt.Errorf("%w: invalid owned object in journal", fs.ErrInvalid)
+			return fmt.Errorf("%w: invalid owned object in journal", ErrInvalid)
 		}
 	}
 	if j.Pending != 0 && !j.Config.wants(j.Pending-1) {
-		return fmt.Errorf("%w: invalid pending object in journal", fs.ErrInvalid)
+		return fmt.Errorf("%w: invalid pending object in journal", ErrInvalid)
 	}
 
 	return nil

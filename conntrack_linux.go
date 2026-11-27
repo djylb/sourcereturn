@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -30,7 +29,7 @@ func (h *linuxSourceHost) clearMarks(ctx context.Context, target netip.AddrPort,
 		return nil
 	}
 	if !verified {
-		return fmt.Errorf("%w: transparent return ownership changed; retaining tracked marks and pending cleanup", ErrConflict)
+		return fmt.Errorf("%w: ownership changed; retaining tracked marks and pending cleanup", ErrConflict)
 	}
 	for line := range strings.Lines(out) {
 		if strings.TrimSpace(line) == "" {
@@ -55,7 +54,7 @@ func (h *linuxSourceHost) clearMarks(ctx context.Context, target netip.AddrPort,
 		return err
 	}
 	if strings.TrimSpace(out) != "" {
-		return fmt.Errorf("%w: tracked transparent return marks remain after cleanup", ErrConflict)
+		return fmt.Errorf("%w: tracked marks remain after cleanup", ErrConflict)
 	}
 	return nil
 }
@@ -74,13 +73,13 @@ func conntrackSelector(line string, target netip.AddrPort) ([]string, error) {
 		}
 	}
 	if _, e := strconv.ParseUint(id, 10, 32); e != nil {
-		return nil, fmt.Errorf("%w: conntrack omitted valid ID", fs.ErrInvalid)
+		return nil, fmt.Errorf("%w: conntrack omitted valid ID", ErrInvalid)
 	}
 	if ip, e := netip.ParseAddr(src); e != nil || ip.BitLen() != target.Addr().BitLen() {
-		return nil, fmt.Errorf("%w: conntrack omitted original source", fs.ErrInvalid)
+		return nil, fmt.Errorf("%w: conntrack omitted original source", ErrInvalid)
 	}
 	if _, e := strconv.ParseUint(sport, 10, 16); e != nil {
-		return nil, fmt.Errorf("%w: conntrack omitted original TCP source port", fs.ErrInvalid)
+		return nil, fmt.Errorf("%w: conntrack omitted original TCP source port", ErrInvalid)
 	}
 
 	// conntrack declares --id with an optional argument. Keep the value in
@@ -108,7 +107,7 @@ func (h *linuxSourceHost) checkMarks(ctx context.Context, active bool) error {
 	return nil
 }
 
-func (c Reservation) ownsFlow(line string) bool {
+func (c Config) ownsFlow(line string) bool {
 	fields := strings.Fields(line)
 	if len(fields) == 0 || fields[0] != tcpProtocol {
 		return false

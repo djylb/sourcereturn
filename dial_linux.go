@@ -23,15 +23,15 @@ func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target ne
 		}
 		rows, err := ipRecords(ctx, familyArg(source.Is6()), routeKind, "get", "fibmatch", source.String(), "from", target.Addr().String(), "mark", strconv.FormatUint(uint64(mark), 10), "ipproto", tcpProtocol)
 		if err != nil {
-			return nil, fmt.Errorf("transparent return route from %s: %w", target, err)
+			return nil, fmt.Errorf("return route from %s: %w", target, err)
 		}
 		if len(rows) != 1 || rows[0].field("dst") == "" {
-			return nil, fmt.Errorf("%w: ambiguous transparent return route", ErrConflict)
+			return nil, fmt.Errorf("%w: ambiguous return route", ErrConflict)
 		}
 		route := rows[0]
 		if mark == 0 {
 			if route.field("type") != "" && !route.named("type", "unicast", "1") {
-				return nil, fmt.Errorf("%w: visitor has no independent unicast return route", ErrConflict)
+				return nil, fmt.Errorf("%w: source has no independent unicast return route", ErrConflict)
 			}
 		} else if table, e := route.number("table"); e != nil || table != h.state.Config.Table || !route.named("type", "local", "2") || route.field("dev") != "lo" {
 			return nil, fmt.Errorf("%w: marked TCP reply does not use the dedicated local table", ErrConflict)

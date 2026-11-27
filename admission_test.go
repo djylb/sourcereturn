@@ -30,27 +30,27 @@ func TestInterfaceEnumerationRejectsPartialResults(t *testing.T) {
 	}
 }
 
-func TestReservationBoundaries(t *testing.T) {
-	c := fixtureReservation()
+func TestConfigBoundaries(t *testing.T) {
+	c := fixtureConfig()
 	c.StateDir = t.TempDir()
 	c.AllowSource = func(netip.Addr) bool { return true }
 	c.Table, c.Priority, c.MarkBit = 256, 32765, 1<<31
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	for _, change := range []func(*Reservation){
-		func(r *Reservation) { r.CheckInterval = -time.Second }, func(r *Reservation) { r.StateDir = filepath.Join("relative", "dir") },
-		func(r *Reservation) { r.AllowSource = nil }, func(r *Reservation) { r.MarkBit = 0 },
-		func(r *Reservation) { r.DedicatedTargets = append(r.DedicatedTargets, r.DedicatedTargets[0]) },
-		func(r *Reservation) {
+	for _, change := range []func(*Config){
+		func(r *Config) { r.CheckInterval = -time.Second }, func(r *Config) { r.StateDir = filepath.Join("relative", "dir") },
+		func(r *Config) { r.AllowSource = nil }, func(r *Config) { r.MarkBit = 0 },
+		func(r *Config) { r.DedicatedTargets = append(r.DedicatedTargets, r.DedicatedTargets[0]) },
+		func(r *Config) {
 			r.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1%lo]:80")}
 		},
-		func(r *Reservation) { r.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[ff02::1]:80")} },
-		func(r *Reservation) { r.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[::]:80")} },
+		func(r *Config) { r.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[ff02::1]:80")} },
+		func(r *Config) { r.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[::]:80")} },
 	} {
 		r := c
 		change(&r)
-		if err := r.Validate(); !errors.Is(err, fs.ErrInvalid) {
+		if err := r.Validate(); !errors.Is(err, ErrInvalid) {
 			t.Fatal("invalid reservation", err)
 		}
 	}
@@ -61,7 +61,7 @@ func TestAddressIsolationWithPermissivePolicy(t *testing.T) {
 	v6 := netip.MustParseAddrPort("[2001:db8::1]:80")
 	h := new(socketHost)
 	local := []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.2"), netip.MustParseAddr("2001:db8::2")}
-	d := Dialer{host: h, cfg: Reservation{DedicatedTargets: []netip.AddrPort{v4, v6}, AllowSource: func(netip.Addr) bool { return true }, InterfaceAddrs: func() ([]netip.Addr, error) { return local, nil }}}
+	d := Dialer{host: h, done: make(chan struct{}), cfg: Config{DedicatedTargets: []netip.AddrPort{v4, v6}, AllowSource: func(netip.Addr) bool { return true }, InterfaceAddrs: func() ([]netip.Addr, error) { return local, nil }}}
 	for _, pair := range []struct {
 		src string
 		dst netip.AddrPort
@@ -109,23 +109,28 @@ func (h *monitoredHost) close(context.Context) error {
 func TestMonitorAndCleanupRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := new(monitoredHost)
-		d := Dialer{host: h, scope: lifecycle.New(t.Context(), lifecycle.CancelOnError()), cfg: Reservation{CheckInterval: time.Second}}
+		d := Dialer{host: h, done: make(chan struct{}), scope: lifecycle.New(t.Context(), lifecycle.CancelOnError()), cfg: Config{CheckInterval: time.Second}}
 		if err := d.scope.Go("monitor", d.watch); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
 		time.Sleep(time.Second) // virtual time inside synctest
 		synctest.Wait()
-		if h.checks.Load() != 1 || d.Status() != nil {
-			t.Fatal(h.checks.Load(), d.Status())
+		if h.checks.Load() != 1 || d.Err() != nil {
+			t.Fatal(h.checks.Load(), d.Err())
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if h.checks.Load() != 2 || h.closes.Load() != 1 || !errors.Is(d.Status(), ErrConflict) || !errors.Is(d.Status(), fs.ErrPermission) {
-			t.Fatal(h.checks.Load(), h.closes.Load(), d.Status())
+		if h.checks.Load() != 2 || h.closes.Load() != 1 || !errors.Is(d.Err(), ErrConflict) || !errors.Is(d.Err(), fs.ErrPermission) {
+			t.Fatal(h.checks.Load(), h.closes.Load(), d.Err())
 		}
-		if err := d.Close(); err != nil || h.closes.Load() != 2 || errors.Is(d.Status(), fs.ErrPermission) || !errors.Is(d.Status(), ErrConflict) {
-			t.Fatal(h.closes.Load(), d.Status(), err)
+		select {
+		case <-d.Done():
+		default:
+			t.Fatal("Done not closed after a conflict")
+		}
+		if err := d.Close(); err != nil || h.closes.Load() != 2 || errors.Is(d.Err(), fs.ErrPermission) || !errors.Is(d.Err(), ErrConflict) {
+			t.Fatal(h.closes.Load(), d.Err(), err)
 		}
 	})
 }
@@ -148,14 +153,14 @@ func TestUnopenedDialer(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(d.Status(), net.ErrClosed) {
-		t.Fatal(d.Status())
+	if !errors.Is(d.Err(), net.ErrClosed) {
+		t.Fatal(d.Err())
 	}
 	if _, err := d.DialContext(t.Context(), netip.Addr{}, netip.AddrPort{}); !errors.Is(err, net.ErrClosed) {
 		t.Fatal(err)
 	}
 	if !supported {
-		if _, err := Open(t.Context(), Reservation{}); !errors.Is(err, errors.ErrUnsupported) {
+		if _, err := Open(t.Context(), Config{}); !errors.Is(err, errors.ErrUnsupported) {
 			t.Fatal(err)
 		}
 		if err := Recover(t.Context(), t.TempDir()); !errors.Is(err, errors.ErrUnsupported) {

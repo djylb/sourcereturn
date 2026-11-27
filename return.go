@@ -1,11 +1,18 @@
-// Package sourcereturn dials dedicated local TCP backends using an authorized visitor address.
+// Package sourcereturn dials dedicated local TCP backends using an
+// authorized client source address as the connection's peer address.
+//
+// Only Linux is supported. On other operating systems Open and Recover
+// return an error that matches errors.ErrUnsupported.
+//
+// Errors match ErrInvalid for invalid configuration or unreadable host and
+// journal state, ErrConflict for ownership conflicts, ErrDenied for failed
+// admission checks and net.ErrClosed for a closed dialer.
 package sourcereturn
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -22,20 +29,23 @@ const (
 	cleanupTimeout = 30 * time.Second
 )
 
+// ErrInvalid indicates an invalid configuration or unreadable host or journal state.
+var ErrInvalid = errors.New("sourcereturn: invalid")
+
 // ErrConflict indicates that the host cannot establish exclusive ownership
 // of a reserved resource, or that the observed host state changed.
-var ErrConflict = errors.New("transparent return reservation conflict")
+var ErrConflict = errors.New("sourcereturn: reservation conflict")
 
 // ErrDenied indicates that the source or target failed admission checks.
-var ErrDenied = errors.New("transparent return dial denied")
+var ErrDenied = errors.New("sourcereturn: dial denied")
 
-// Reservation identifies resources exclusively assigned to this dialer.
+// Config identifies resources exclusively assigned to one Dialer.
 // StateDir is a trusted absolute directory. DedicatedTargets must be local
 // TCP endpoints isolated from ordinary DNAT, including after translation.
-type Reservation struct {
+type Config struct {
 	DedicatedTargets []netip.AddrPort
 	StateDir         string
-	// AllowSource authorizes a native visitor address. Open requires an explicit policy.
+	// AllowSource authorizes a native client source address. Open requires an explicit policy.
 	// It can run concurrently for different dials.
 	AllowSource func(netip.Addr) bool
 	// InterfaceAddrs enumerates all assigned addresses, or returns an error if
@@ -43,39 +53,42 @@ type Reservation struct {
 	InterfaceAddrs func() ([]netip.Addr, error)
 	// CheckInterval controls runtime readback. Zero selects one second.
 	CheckInterval time.Duration
-	// Table is a private, unoccupied routing table in this namespace.
+	// Table is a private, unoccupied routing table in this namespace:
+	// 1 to 4294967295 excluding the reserved tables 252 to 255.
 	Table uint32
-	// Priority must be unoccupied and precede the main routing table.
+	// Priority is an unoccupied policy rule priority that precedes the main
+	// routing table: 1 to 32765.
 	Priority uint32
-	// MarkBit is one nonzero packet and conntrack mark bit.
+	// MarkBit is one packet and conntrack mark bit: a nonzero power of two.
 	MarkBit uint32
 }
 
-// Validate checks the static reservations before host preflight.
-func (c Reservation) Validate() error {
+// Validate checks the static configuration before host preflight.
+// Errors match ErrInvalid.
+func (c Config) Validate() error {
 	if c.AllowSource == nil {
-		return fmt.Errorf("%w: a visitor authorization policy is required", fs.ErrInvalid)
+		return fmt.Errorf("%w: a source authorization policy is required", ErrInvalid)
 	}
 	return c.validateResources()
 }
 
-func (c Reservation) validateResources() error {
+func (c Config) validateResources() error {
 	if c.CheckInterval < 0 {
-		return fmt.Errorf("%w: negative check interval", fs.ErrInvalid)
+		return fmt.Errorf("%w: negative check interval", ErrInvalid)
 	}
 	if len(c.DedicatedTargets) == 0 || !filepath.IsAbs(c.StateDir) {
-		return fmt.Errorf("%w: an absolute state directory and dedicated TCP endpoints are required", fs.ErrInvalid)
+		return fmt.Errorf("%w: an absolute state directory and dedicated TCP endpoints are required", ErrInvalid)
 	}
 	if c.Table == 0 || c.Table >= 252 && c.Table <= 255 || c.Priority == 0 || c.Priority >= 32766 {
-		return fmt.Errorf("%w: a private routing table and priority before main are required", fs.ErrInvalid)
+		return fmt.Errorf("%w: a private routing table and priority before main are required", ErrInvalid)
 	}
 	if c.MarkBit == 0 || c.MarkBit&(c.MarkBit-1) != 0 {
-		return fmt.Errorf("%w: reserve exactly one mark bit", fs.ErrInvalid)
+		return fmt.Errorf("%w: reserve exactly one mark bit", ErrInvalid)
 	}
 	seen := make(map[netip.AddrPort]bool, len(c.DedicatedTargets))
 	for _, a := range c.DedicatedTargets {
 		if a.Addr().Is4In6() || a.Addr().Zone() != "" || a.Port() == 0 || !a.Addr().IsGlobalUnicast() && !a.Addr().IsLoopback() || seen[a] {
-			return fmt.Errorf("%w: invalid or duplicate dedicated TCP endpoint %s", fs.ErrInvalid, a)
+			return fmt.Errorf("%w: invalid or duplicate dedicated TCP endpoint %s", ErrInvalid, a)
 		}
 		seen[a] = true
 	}
@@ -96,8 +109,10 @@ type Dialer struct {
 	cleanupMu  sync.Mutex
 	cleanupErr error
 	host       sourceHost
-	cfg        Reservation
+	cfg        Config
 	scope      *lifecycle.Scope
+	done       chan struct{}
+	doneOnce   sync.Once
 	pending    sync.WaitGroup
 	live       map[*sourceConn]struct{}
 	fault      error
@@ -124,11 +139,12 @@ func (c *sourceConn) CloseWrite() error {
 	return errors.ErrUnsupported
 }
 
-// Open completes host preflight and installation before it
-// admits dials. The caller closes it after stopping the service.
-func Open(ctx context.Context, cfg Reservation) (*Dialer, error) {
+// Open completes host preflight and installation before it admits dials.
+// The context bounds startup. The caller closes the dialer after stopping
+// the service.
+func Open(ctx context.Context, cfg Config) (*Dialer, error) {
 	if !supported {
-		return nil, fmt.Errorf("transparent TCP return requires Linux: %w", errors.ErrUnsupported)
+		return nil, fmt.Errorf("sourcereturn: requires Linux: %w", errors.ErrUnsupported)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -140,16 +156,16 @@ func Open(ctx context.Context, cfg Reservation) (*Dialer, error) {
 		cfg.CheckInterval = time.Second
 	}
 	if cfg.InterfaceAddrs == nil {
-		cfg.InterfaceAddrs = InterfaceAddrs
+		cfg.InterfaceAddrs = SystemInterfaceAddrs
 	}
 	cfg.DedicatedTargets = slices.Clone(cfg.DedicatedTargets)
 	h, err := openSourceHost(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	s := &Dialer{host: h, cfg: cfg, live: make(map[*sourceConn]struct{}),
+	s := &Dialer{host: h, cfg: cfg, live: make(map[*sourceConn]struct{}), done: make(chan struct{}),
 		scope: lifecycle.New(context.WithoutCancel(ctx), lifecycle.CancelOnError())}
-	if err = s.scope.Go("transparent return monitor", s.watch); err != nil {
+	if err = s.scope.Go("sourcereturn monitor", s.watch); err != nil {
 		s.scope.Close(err)
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
@@ -173,10 +189,10 @@ func (s *Dialer) watch(ctx context.Context) error {
 			switch {
 			case err != nil:
 				s.withdraw(ctx, err)
-				slog.Error("transparent return stopped", "error", s.Status())
+				slog.Error("sourcereturn stopped", "error", s.Err())
 				return nil
 			case restored:
-				slog.Warn("transparent return restored missing owned objects")
+				slog.Warn("sourcereturn restored missing owned objects")
 			}
 		}
 	}
@@ -194,11 +210,18 @@ func (s *Dialer) withdraw(ctx context.Context, cause error) {
 	s.pending.Wait()
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
-	_ = s.closeHost(cleanup) // Status retains both the conflict and any cleanup failure.
+	_ = s.closeHost(cleanup) // Err retains both the conflict and any cleanup failure.
+	s.finish()
 }
 
+func (s *Dialer) finish() { s.doneOnce.Do(func() { close(s.done) }) }
+
+// Done returns a channel that is closed once the dialer stops, after a
+// runtime conflict or Close, and its host cleanup attempt has finished.
+func (s *Dialer) Done() <-chan struct{} { return s.done }
+
 // Status reports a stopped watcher or an explicitly closed return path.
-func (s *Dialer) Status() error {
+func (s *Dialer) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fault != nil || s.cleanupErr != nil {
@@ -227,7 +250,7 @@ func (s *Dialer) stopLocked() {
 	}
 }
 
-// DialContext binds only the authorized visitor address. The kernel chooses
+// DialContext binds only the authorized client source address. The kernel chooses
 // the source port; the target endpoint isolates this path from DNAT.
 func (s *Dialer) DialContext(ctx context.Context, source netip.Addr, target netip.AddrPort) (net.Conn, error) {
 	s.mu.Lock()
@@ -243,17 +266,17 @@ func (s *Dialer) DialContext(ctx context.Context, source netip.Addr, target neti
 		return nil, err
 	}
 	if !source.IsGlobalUnicast() || source.Zone() != "" || source.Is4In6() || source.BitLen() != target.Addr().BitLen() || source == target.Addr() || !slices.Contains(s.cfg.DedicatedTargets, target) || !s.cfg.AllowSource(source) {
-		return nil, fmt.Errorf("%w: expected an authorized visitor and dedicated backend of the same address family", ErrDenied)
+		return nil, fmt.Errorf("%w: expected an authorized source and dedicated backend of the same address family", ErrDenied)
 	}
 	addrs, err := s.cfg.InterfaceAddrs()
 	if err != nil {
-		return nil, fmt.Errorf("cannot verify transparent visitor against local interfaces: %w", err)
+		return nil, fmt.Errorf("cannot verify source against local interfaces: %w", err)
 	}
 	localTarget := false
 	for _, a := range addrs {
 		local := a.Unmap().WithZone("")
 		if !local.IsValid() || local == source {
-			return nil, fmt.Errorf("%w: cannot establish that the visitor address is nonlocal", ErrDenied)
+			return nil, fmt.Errorf("%w: cannot establish that the source address is nonlocal", ErrDenied)
 		}
 		localTarget = localTarget || local == target.Addr()
 	}
@@ -297,5 +320,17 @@ func (s *Dialer) Close() error {
 		return err
 	}
 	s.pending.Wait()
-	return s.closeHost(ctx)
+	err := s.closeHost(ctx)
+	s.finish()
+	return err
+}
+
+// Recover releases host state left by a crashed Dialer whose journal is in
+// stateDir. Call it at startup, before Open, in the original network
+// namespace; also call it when the feature has been disabled so stale state
+// is removed. It is idempotent: a missing journal in an absolute directory
+// returns nil on Linux. A relative stateDir matches ErrInvalid. On other
+// operating systems it returns an error matching errors.ErrUnsupported.
+func Recover(ctx context.Context, stateDir string) error {
+	return recoverHost(ctx, stateDir)
 }

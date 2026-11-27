@@ -18,14 +18,14 @@ const (
 )
 
 type ipSourceObjects struct {
-	cfg   Reservation
+	cfg   Config
 	token string
 }
 
 func (p *ipSourceObjects) name() string {
 	return "sourcereturn_" + strconv.FormatUint(uint64(p.cfg.Table), 10)
 }
-func markArg(c Reservation) string { return fmt.Sprintf("%#x/%#x", c.MarkBit, c.MarkBit) }
+func markArg(c Config) string { return fmt.Sprintf("%#x/%#x", c.MarkBit, c.MarkBit) }
 
 type ipRecord map[string]json.RawMessage
 
@@ -109,7 +109,7 @@ func markExpressionConflict(fields []string, i int, bit uint32) bool {
 	return used&bit != 0
 }
 
-func (c Reservation) wants(i int) bool {
+func (c Config) wants(i int) bool {
 	if i == returnNFT {
 		return true
 	}

@@ -47,7 +47,7 @@ func TestNetworkNamespace(t *testing.T) {
 		if ns != os.Getenv("SOURCERETURN_TEST_NS") {
 			t.Fatal("unexpected crash helper namespace")
 		}
-		_, err = Open(t.Context(), systemReservation(dir))
+		_, err = Open(t.Context(), systemConfig(dir))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -73,7 +73,7 @@ func testDualReturn(t *testing.T, ns string) {
 		return string(out)
 	}
 	run("ip", "link", "set", "lo", "up")
-	run("ip", "link", "add", "outside", "type", "veth", "peer", "name", "visitor")
+	run("ip", "link", "add", "outside", "type", "veth", "peer", "name", "client")
 	run("ip", "link", "set", "outside", "up")
 	run("ip", "addr", "add", "192.0.2.1/24", "dev", "outside")
 	run("ip", "-6", "addr", "add", "2001:db8::1/64", "dev", "outside", "nodad")
@@ -84,10 +84,10 @@ func testDualReturn(t *testing.T, ns string) {
 			t.Fatal(err)
 		}
 	}
-	pid := startVisitor(ctx, t, run)
+	pid := startClient(ctx, t, run)
 
-	cfg := systemReservation(t.TempDir())
-	// Ordinary inbound connections from the same visitor are translated
+	cfg := systemConfig(t.TempDir())
+	// Ordinary inbound connections from the same client are translated
 	// to a different backend socket and must keep their normal reply route.
 	run("nft", "add", "table", "inet", "ordinary")
 	run("nft", "add", "chain", "inet", "ordinary", "in", "{ type nat hook prerouting priority dstnat; }")
@@ -127,7 +127,7 @@ func assertRoutingReleased(t *testing.T, run func(string, ...string) string) {
 	}
 }
 
-func testConnections(ctx context.Context, t *testing.T, cfg Reservation, pid string, run func(string, ...string) string) {
+func testConnections(ctx context.Context, t *testing.T, cfg Config, pid string, run func(string, ...string) string) {
 	t.Helper()
 	d, err := Open(ctx, cfg)
 	if err != nil {
@@ -150,8 +150,8 @@ func testConnections(ctx context.Context, t *testing.T, cfg Reservation, pid str
 			t.Fatalf("%s: unrelated mark lost: %s", family, out)
 		}
 	}
-	if !errors.Is(d.Status(), net.ErrClosed) {
-		t.Fatal(d.Status())
+	if !errors.Is(d.Err(), net.ErrClosed) {
+		t.Fatal(d.Err())
 	}
 }
 
@@ -180,7 +180,7 @@ func checkClose(t *testing.T, c io.Closer, want error) {
 	}
 }
 
-func testConflictRevokes(ctx context.Context, t *testing.T, cfg Reservation, run func(string, ...string) string) {
+func testConflictRevokes(ctx context.Context, t *testing.T, cfg Config, run func(string, ...string) string) {
 	t.Helper()
 	address := cfg.DedicatedTargets[1].Addr()
 	listener, err := net.ListenTCP("tcp6", net.TCPAddrFromAddrPort(netip.AddrPortFrom(address, 0)))
@@ -217,8 +217,8 @@ func testConflictRevokes(ctx context.Context, t *testing.T, cfg Reservation, run
 	if _, err = c.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
 		t.Fatal("live socket survived conflict", err)
 	}
-	if !errors.Is(d.Status(), ErrConflict) {
-		t.Fatal("missing conflict status", d.Status())
+	if !errors.Is(d.Err(), ErrConflict) {
+		t.Fatal("missing conflict status", d.Err())
 	}
 	checkClose(t, d, ErrConflict)
 	if out := run("ip", "-4", "rule", "show", priorityField, "200"); !strings.Contains(out, "main") {
@@ -239,7 +239,7 @@ func testExecutable(t *testing.T) string {
 	return path
 }
 
-func startVisitor(ctx context.Context, t *testing.T, run func(string, ...string) string) string {
+func startClient(ctx context.Context, t *testing.T, run func(string, ...string) string) string {
 	t.Helper()
 	peer := exec.CommandContext(ctx, "unshare", "-n", "--", "sh", "-c", "echo ready; exec cat >/dev/null")
 	input, err := peer.StdinPipe()
@@ -256,17 +256,17 @@ func startVisitor(ctx context.Context, t *testing.T, run func(string, ...string)
 	t.Cleanup(func() { _ = input.Close(); _ = peer.Wait() })
 	var result [6]byte
 	if _, err = io.ReadFull(ready, result[:]); err != nil || string(result[:]) != "ready\n" {
-		t.Fatal("visitor namespace", err)
+		t.Fatal("client namespace", err)
 	}
 	pid := strconv.Itoa(peer.Process.Pid)
-	run("ip", "link", "set", "visitor", "netns", pid)
+	run("ip", "link", "set", "client", "netns", pid)
 	enter := func(args ...string) {
 		run("nsenter", append([]string{"-t", pid, "-n", "--"}, args...)...)
 	}
 	enter("ip", "link", "set", "lo", "up")
-	enter("ip", "link", "set", "visitor", "up")
-	enter("ip", "addr", "add", "192.0.2.2/24", "dev", "visitor")
-	enter("ip", "-6", "addr", "add", "2001:db8::2/64", "dev", "visitor", "nodad")
+	enter("ip", "link", "set", "client", "up")
+	enter("ip", "addr", "add", "192.0.2.2/24", "dev", "client")
+	enter("ip", "-6", "addr", "add", "2001:db8::2/64", "dev", "client", "nodad")
 
 	return pid
 }
@@ -313,7 +313,7 @@ func testRoundTrip(ctx context.Context, t *testing.T, d *Dialer, ap netip.AddrPo
 	if _, e = io.ReadFull(c, marker[:]); e != nil || marker[0] != 'T' {
 		t.Fatal("transparent reply", e)
 	}
-	// Both connections from this visitor remain open during the ordinary round trip.
+	// Both connections from this client remain open during the ordinary round trip.
 	testOrdinaryReply(ctx, t, pid, ap, ordinary, source)
 
 	_ = server.Close()
@@ -322,8 +322,8 @@ func testRoundTrip(ctx context.Context, t *testing.T, d *Dialer, ap netip.AddrPo
 
 func testOrdinaryReply(ctx context.Context, t *testing.T, pid string, ap netip.AddrPort, ordinary *net.TCPListener, source string) {
 	t.Helper()
-	cmd := exec.CommandContext(ctx, "nsenter", "-t", pid, "-n", "--", testExecutable(t), "-test.run=^TestVisitorReply$", "-test.timeout=5s")
-	cmd.Env = append(os.Environ(), "SOURCERETURN_VISITOR="+netip.AddrPortFrom(ap.Addr(), 8082).String())
+	cmd := exec.CommandContext(ctx, "nsenter", "-t", pid, "-n", "--", testExecutable(t), "-test.run=^TestClientReply$", "-test.timeout=5s")
+	cmd.Env = append(os.Environ(), "SOURCERETURN_CLIENT="+netip.AddrPortFrom(ap.Addr(), 8082).String())
 	var output bytes.Buffer
 	cmd.Stdout = &output
 	cmd.Stderr = &output
@@ -361,16 +361,16 @@ func peerIP(t *testing.T, c net.Conn) netip.Addr {
 	return peer.AddrPort().Addr().Unmap()
 }
 
-func systemReservation(dir string) Reservation {
-	return Reservation{StateDir: dir, Table: 10001, Priority: 200, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:8080"), netip.MustParseAddrPort("[2001:db8::1]:8080")}, AllowSource: func(a netip.Addr) bool {
+func systemConfig(dir string) Config {
+	return Config{StateDir: dir, Table: 10001, Priority: 200, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:8080"), netip.MustParseAddrPort("[2001:db8::1]:8080")}, AllowSource: func(a netip.Addr) bool {
 		return a == netip.MustParseAddr("192.0.2.2") || a == netip.MustParseAddr("2001:db8::2")
 	}}
 }
 
-func TestVisitorReply(t *testing.T) {
-	dest := os.Getenv("SOURCERETURN_VISITOR")
+func TestClientReply(t *testing.T) {
+	dest := os.Getenv("SOURCERETURN_CLIENT")
 	if dest == "" {
-		t.Skip("visitor helper")
+		t.Skip("client helper")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()

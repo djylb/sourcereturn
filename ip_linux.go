@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"math"
 	"strconv"
 	"strings"
@@ -22,7 +21,7 @@ func ipRecords(ctx context.Context, family string, args ...string) ([]ipRecord, 
 		return nil, err
 	}
 	if rec == nil {
-		return nil, fmt.Errorf("%w: expected routing record array", fs.ErrInvalid)
+		return nil, fmt.Errorf("%w: expected routing record array", ErrInvalid)
 	}
 	return rec, nil
 }
@@ -58,7 +57,7 @@ func (p *ipSourceObjects) inspect(ctx context.Context) (sourceInspection, error)
 
 func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row ipRecord) error {
 	if len(row) == 0 {
-		return fmt.Errorf("%w: empty routing record", fs.ErrInvalid)
+		return fmt.Errorf("%w: empty routing record", ErrInvalid)
 	}
 	// A route without a table belongs to main. Rules such as goto may omit
 	// table, but every rule in the detailed listing has a priority.
@@ -75,14 +74,14 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 		default:
 			tb, err = row.number("table")
 			if err != nil {
-				return fmt.Errorf("%w: unreadable routing table", fs.ErrInvalid)
+				return fmt.Errorf("%w: unreadable routing table", ErrInvalid)
 			}
 		}
 	}
 	if i == returnRule {
 		prio, err = row.number(priorityField)
 		if err != nil {
-			return fmt.Errorf("%w: unreadable routing priority", fs.ErrInvalid)
+			return fmt.Errorf("%w: unreadable routing priority", ErrInvalid)
 		}
 	}
 	if tb == p.cfg.Table || i == returnRule && prio == p.cfg.Priority {

@@ -12,13 +12,12 @@ import (
 
 const supported = false
 
-func openSourceHost(context.Context, Reservation) (sourceHost, error) {
+func openSourceHost(context.Context, Config) (sourceHost, error) {
 	return nil, errors.ErrUnsupported
 }
 
-// Recover requires Linux and the original network namespace.
-func Recover(_ context.Context, stateDir string) error {
-	unsupported := fmt.Errorf("transparent TCP recovery requires Linux: %w", errors.ErrUnsupported)
+func recoverHost(_ context.Context, stateDir string) error {
+	unsupported := fmt.Errorf("sourcereturn: recovery requires Linux: %w", errors.ErrUnsupported)
 	if !filepath.IsAbs(stateDir) {
 		return unsupported
 	}

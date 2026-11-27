@@ -42,7 +42,7 @@ func sourceClaim(ctx context.Context, files statefile.OSFS) (func(), error) {
 	var lc net.ListenConfig
 	l, err := lc.Listen(ctx, "unix", "@sourcereturn")
 	if err != nil {
-		return nil, fmt.Errorf("%w: cannot claim transparent return in this network namespace: %w", ErrConflict, err)
+		return nil, fmt.Errorf("%w: cannot claim the reservation in this network namespace: %w", ErrConflict, err)
 	}
 	lock, err := files.Lock("sourcereturn.lock")
 	if err != nil {
@@ -52,7 +52,7 @@ func sourceClaim(ctx context.Context, files statefile.OSFS) (func(), error) {
 	return func() { _ = lock.Close(); _ = l.Close() }, nil
 }
 
-func openSourceHost(ctx context.Context, c Reservation) (sourceHost, error) {
+func openSourceHost(ctx context.Context, c Config) (sourceHost, error) {
 	c.StateDir = filepath.Clean(c.StateDir)
 	files := statefile.OSFS{Root: c.StateDir}
 	release, err := sourceClaim(ctx, files)
@@ -94,14 +94,12 @@ func openSourceHost(ctx context.Context, c Reservation) (sourceHost, error) {
 	return h, nil
 }
 
-// Recover releases a crashed reservation in its original network namespace.
-// A missing journal in an absolute state directory succeeds on Linux.
-func Recover(ctx context.Context, stateDir string) error {
+func recoverHost(ctx context.Context, stateDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !filepath.IsAbs(stateDir) {
-		return fmt.Errorf("%w: recovery requires an absolute state directory", fs.ErrInvalid)
+		return fmt.Errorf("%w: recovery requires an absolute state directory", ErrInvalid)
 	}
 	stateDir = filepath.Clean(stateDir)
 	files := statefile.OSFS{Root: stateDir}
@@ -190,9 +188,9 @@ func returnCommand(ctx context.Context, stdin, name string, args ...string) (str
 	b, err := cmd.Output()
 	if err != nil {
 		if ctxErr := cctx.Err(); ctxErr != nil {
-			return "", fmt.Errorf("transparent return %s: %w", name, ctxErr)
+			return "", fmt.Errorf("%s: %w", name, ctxErr)
 		}
-		return "", fmt.Errorf("transparent return %s: %w", name, err)
+		return "", fmt.Errorf("%s: %w", name, err)
 	}
 	return string(b), nil
 }
@@ -262,7 +260,7 @@ func (h *linuxSourceHost) validateHost() error {
 	}
 	for _, t := range c.DedicatedTargets {
 		if !slices.ContainsFunc(addrs, func(a netip.Addr) bool { return a.Unmap() == t.Addr() }) {
-			return fmt.Errorf("%w: transparent backend %s is not assigned in this network namespace", ErrConflict, t)
+			return fmt.Errorf("%w: dedicated backend %s is not assigned in this network namespace", ErrConflict, t)
 		}
 	}
 
@@ -278,7 +276,7 @@ func (h *linuxSourceHost) validateHost() error {
 			}
 			n, e := strconv.Atoi(strings.TrimSpace(string(v)))
 			if e != nil || n < 0 || n > 2 {
-				return fmt.Errorf("%w: cannot verify loopback reverse path filtering", fs.ErrInvalid)
+				return fmt.Errorf("%w: cannot verify loopback reverse path filtering", ErrInvalid)
 			}
 			rpf = max(rpf, n)
 		}

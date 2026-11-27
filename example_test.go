@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/netip"
 	"os"
@@ -14,14 +13,14 @@ import (
 )
 
 func ExampleOpen() {
-	// Supply the authenticated visitor and the administrator's local reservation.
-	connect := func(ctx context.Context, r sourcereturn.Reservation, visitor netip.Addr, target netip.AddrPort) (err error) {
+	// Supply the authenticated client and the administrator's local reservation.
+	connect := func(ctx context.Context, r sourcereturn.Config, client netip.Addr, target netip.AddrPort) (err error) {
 		d, err := sourcereturn.Open(ctx, r)
 		if err != nil {
 			return err
 		}
 		defer func() { err = errors.Join(err, d.Close()) }() //nolint:contextcheck // Closing the reservation must also work after caller cancellation.
-		c, err := d.DialContext(ctx, visitor, target)
+		c, err := d.DialContext(ctx, client, target)
 		if err != nil {
 			return err
 		}
@@ -29,32 +28,32 @@ func ExampleOpen() {
 		return c.Close()
 	}
 	// An empty reservation fails before any host setup.
-	err := connect(context.Background(), sourcereturn.Reservation{}, netip.Addr{}, netip.AddrPort{})
+	err := connect(context.Background(), sourcereturn.Config{}, netip.Addr{}, netip.AddrPort{})
 	fmt.Println(err != nil)
 	// Output: true
 }
 
-func ExampleReservation_Validate() {
+func ExampleConfig_Validate() {
 	dir, err := filepath.Abs("return-state")
 	if err != nil {
 		panic(err)
 	}
-	visitor := netip.MustParseAddr("2001:db8::2")
-	r := sourcereturn.Reservation{
+	client := netip.MustParseAddr("2001:db8::2")
+	r := sourcereturn.Config{
 		StateDir: dir, Table: 10001, Priority: 200, MarkBit: 4,
 		DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("[::1]:8080")},
-		AllowSource:      func(addr netip.Addr) bool { return addr == visitor },
+		AllowSource:      func(addr netip.Addr) bool { return addr == client },
 	}
 	fmt.Println(r.Validate())
-	fmt.Println(errors.Is((sourcereturn.Reservation{}).Validate(), fs.ErrInvalid))
+	fmt.Println(errors.Is((sourcereturn.Config{}).Validate(), sourcereturn.ErrInvalid))
 	// Output:
 	// <nil>
 	// true
 }
 
-func ExampleDialer_Status() {
+func ExampleDialer_Err() {
 	var d sourcereturn.Dialer
-	fmt.Println(errors.Is(d.Status(), net.ErrClosed), d.Close())
+	fmt.Println(errors.Is(d.Err(), net.ErrClosed), d.Close())
 	// Output: true <nil>
 }
 

@@ -31,17 +31,17 @@ func TestJournalIdentity(t *testing.T) {
 		want error
 	}{
 		{"different namespace", func(j *sourceJournal) { j.Namespace = strings.TrimSpace(string(boot)) + "/net:[0]" }, ErrConflict},
-		{"invalid boot id", func(j *sourceJournal) { j.Namespace = strings.Repeat("?", 36) + "/" + ns }, fs.ErrInvalid},
-		{"invalid namespace", func(j *sourceJournal) { j.Namespace = strings.TrimSpace(string(boot)) + "/elsewhere" }, fs.ErrInvalid},
+		{"invalid boot id", func(j *sourceJournal) { j.Namespace = strings.Repeat("?", 36) + "/" + ns }, ErrInvalid},
+		{"invalid namespace", func(j *sourceJournal) { j.Namespace = strings.TrimSpace(string(boot)) + "/elsewhere" }, ErrInvalid},
 		{"old boot", func(j *sourceJournal) { j.Namespace = "00000000-0000-0000-0000-000000000000/" + ns }, nil},
-		{"invalid token", func(j *sourceJournal) { j.Token = "0" }, fs.ErrInvalid},
-		{"invalid pending", func(j *sourceJournal) { j.Pending = len(sourceObjects{}) + 1 }, fs.ErrInvalid},
-		{"mismatched directory", func(j *sourceJournal) { j.Config.StateDir = filepath.Dir(j.Config.StateDir) }, fs.ErrInvalid},
-		{"invalid readback", func(j *sourceJournal) { j.Owned[returnNFT] = "table inet something {}" }, fs.ErrInvalid},
+		{"invalid token", func(j *sourceJournal) { j.Token = "0" }, ErrInvalid},
+		{"invalid pending", func(j *sourceJournal) { j.Pending = len(sourceObjects{}) + 1 }, ErrInvalid},
+		{"mismatched directory", func(j *sourceJournal) { j.Config.StateDir = filepath.Dir(j.Config.StateDir) }, ErrInvalid},
+		{"invalid readback", func(j *sourceJournal) { j.Owned[returnNFT] = "table inet something {}" }, ErrInvalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			j := sourceJournal{Config: systemReservation(dir), Namespace: strings.TrimSpace(string(boot)) + "/" + ns, Token: strings.Repeat("0", 32)}
+			j := sourceJournal{Config: systemConfig(dir), Namespace: strings.TrimSpace(string(boot)) + "/" + ns, Token: strings.Repeat("0", 32)}
 			tc.edit(&j)
 			var b bytes.Buffer
 			if e := gob.NewEncoder(&b).Encode(j); e != nil {
@@ -70,7 +70,7 @@ func TestJournalIdentity(t *testing.T) {
 }
 
 func TestTrackedEndpointClassification(t *testing.T) {
-	cfg := systemReservation(t.TempDir())
+	cfg := systemConfig(t.TempDir())
 	for _, entry := range []struct {
 		line string
 		own  bool
@@ -89,10 +89,10 @@ func TestTrackedEndpointClassification(t *testing.T) {
 }
 
 func TestRoutingInspectionRejectsUnknownIdentities(t *testing.T) {
-	p := ipSourceObjects{cfg: systemReservation(t.TempDir())}
+	p := ipSourceObjects{cfg: systemConfig(t.TempDir())}
 	for _, rec := range []ipRecord{nil, {priorityField: json.RawMessage(`"?"`)}, {priorityField: json.RawMessage("100"), "table": json.RawMessage(`"unknown"`)}} {
 		var now sourceInspection
-		if err := p.record(&now, "-4", returnRule, rec); !errors.Is(err, fs.ErrInvalid) {
+		if err := p.record(&now, "-4", returnRule, rec); !errors.Is(err, ErrInvalid) {
 			t.Fatal(rec, err)
 		}
 	}

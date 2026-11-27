@@ -40,7 +40,7 @@ type objectDriver interface {
 
 type sourceJournal struct {
 	Namespace string
-	Config    Reservation
+	Config    Config
 	Token     string
 	Owned     sourceObjects
 	// Pending records the create before its acknowledgement. A process

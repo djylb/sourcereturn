@@ -15,8 +15,8 @@ import (
 	"github.com/djylb/lifecycle"
 )
 
-func fixtureReservation() Reservation {
-	return Reservation{DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:80"), netip.MustParseAddrPort("[::1]:80")}}
+func fixtureConfig() Config {
+	return Config{DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:80"), netip.MustParseAddrPort("[::1]:80")}}
 }
 
 const (
@@ -58,7 +58,7 @@ func TestDialerRollback(t *testing.T) {
 	for failure := 1; failure <= len(sourceObjects{}); failure++ {
 		f := &returnFixture{fail: failure}
 		var persisted sourceJournal
-		r := returnObjects{driver: f, state: sourceJournal{Config: fixtureReservation()}, save: func(j sourceJournal) error { persisted = j; return nil }}
+		r := returnObjects{driver: f, state: sourceJournal{Config: fixtureConfig()}, save: func(j sourceJournal) error { persisted = j; return nil }}
 		if _, err := r.install(ctx); err == nil {
 			t.Fatal("injected failure passed")
 		}
@@ -82,7 +82,7 @@ func TestDialerRollback(t *testing.T) {
 
 func TestDialerRetainsForeignObjects(t *testing.T) {
 	f := &returnFixture{now: sourceObjects{"", fixtureForeign, ""}}
-	r := returnObjects{driver: f, state: sourceJournal{Config: fixtureReservation()}, save: func(sourceJournal) error { return nil }}
+	r := returnObjects{driver: f, state: sourceJournal{Config: fixtureConfig()}, save: func(sourceJournal) error { return nil }}
 	ctx := t.Context()
 	if _, err := r.install(ctx); err == nil || len(f.log) != 0 {
 		t.Fatal("occupied priority modified", f.log)
@@ -120,7 +120,7 @@ func (f *replacedDuringInstall) add(ctx context.Context, i int) error {
 
 func TestDialerConcurrentReplacement(t *testing.T) {
 	f := new(replacedDuringInstall)
-	r := returnObjects{driver: f, state: sourceJournal{Config: fixtureReservation()}, save: func(sourceJournal) error { return nil }}
+	r := returnObjects{driver: f, state: sourceJournal{Config: fixtureConfig()}, save: func(sourceJournal) error { return nil }}
 	if _, err := r.install(t.Context()); err == nil || f.now[returnNFT] != "" {
 		t.Fatal("installed over a concurrent route replacement", f.now, err)
 	}
@@ -130,14 +130,14 @@ func TestDialerConcurrentReplacement(t *testing.T) {
 }
 
 func TestReservation(t *testing.T) {
-	cfg := Reservation{AllowSource: func(netip.Addr) bool { return false }, StateDir: t.TempDir(), Table: 12345, Priority: 200, MarkBit: 8, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}
+	cfg := Config{AllowSource: func(netip.Addr) bool { return false }, StateDir: t.TempDir(), Table: 12345, Priority: 200, MarkBit: 8, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []func(*Reservation){
-		func(c *Reservation) { c.Table = 254 }, func(c *Reservation) { c.Priority = 32766 },
-		func(c *Reservation) { c.MarkBit = 3 }, func(c *Reservation) { c.DedicatedTargets = nil },
-		func(c *Reservation) {
+	for _, bad := range []func(*Config){
+		func(c *Config) { c.Table = 254 }, func(c *Config) { c.Priority = 32766 },
+		func(c *Config) { c.MarkBit = 3 }, func(c *Config) { c.DedicatedTargets = nil },
+		func(c *Config) {
 			c.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[::ffff:127.0.0.1]:80")}
 		},
 	} {
@@ -150,7 +150,7 @@ func TestReservation(t *testing.T) {
 }
 
 func TestDialerOwnershipAndMasks(t *testing.T) {
-	p := ipSourceObjects{cfg: Reservation{Table: 10001, Priority: 200, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}, token: "00000007000000000000000000000000"}
+	p := ipSourceObjects{cfg: Config{Table: 10001, Priority: 200, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}, token: "00000007000000000000000000000000"}
 	rule := `-4{"src":"all","priority":200,"fwmark":"0x4","fwmask":"0x4","table":"10001","protocol":"128","ipproto":"tcp"}`
 	route := `-4{"type":"local","dst":"default","dev":"lo","table":"10001","metric":7,"scope":"254","protocol":"4","flags":[]}`
 	table := `table inet sourcereturn_10001 { # handle 2
@@ -222,7 +222,7 @@ func TestDialerClosesPendingAndActiveDials(t *testing.T) {
 	target := netip.MustParseAddrPort("8.31.0.2:80")
 	source := netip.MustParseAddr("8.31.0.1")
 	h := &socketHost{started: make(chan struct{})}
-	s := Dialer{host: h, cfg: Reservation{AllowSource: func(a netip.Addr) bool { return a == source }, DedicatedTargets: []netip.AddrPort{target}}, scope: lifecycle.New(t.Context(), lifecycle.CancelOnError()), live: make(map[*sourceConn]struct{})}
+	s := Dialer{host: h, done: make(chan struct{}), cfg: Config{AllowSource: func(a netip.Addr) bool { return a == source }, DedicatedTargets: []netip.AddrPort{target}}, scope: lifecycle.New(t.Context(), lifecycle.CancelOnError()), live: make(map[*sourceConn]struct{})}
 	local := []netip.Addr{target.Addr(), netip.MustParseAddr("8.31.0.3")}
 	readErr := io.ErrUnexpectedEOF
 	s.cfg.InterfaceAddrs = func() ([]netip.Addr, error) { return local, readErr }
@@ -278,11 +278,11 @@ func TestDialerClosesPendingAndActiveDials(t *testing.T) {
 
 func TestDialerWithdrawsOnConflict(t *testing.T) {
 	h := new(socketHost)
-	s := Dialer{host: h, scope: lifecycle.New(t.Context(), lifecycle.CancelOnError())}
+	s := Dialer{host: h, done: make(chan struct{}), scope: lifecycle.New(t.Context(), lifecycle.CancelOnError())}
 	conflict := ErrConflict
 	s.withdraw(t.Context(), conflict)
-	if !errors.Is(s.Status(), conflict) || !h.closed {
-		t.Fatal("watcher failed to release host state and report conflict", s.Status())
+	if !errors.Is(s.Err(), conflict) || !h.closed {
+		t.Fatal("watcher failed to release host state and report conflict", s.Err())
 	}
 	if _, err := s.DialContext(t.Context(), netip.Addr{}, netip.AddrPort{}); !errors.Is(err, conflict) {
 		t.Fatal("admission after conflict", err)
@@ -300,7 +300,7 @@ func TestDialerLegacyReservations(t *testing.T) {
 			t.Errorf("missed rule %q", line)
 		}
 	}
-	p := ipSourceObjects{cfg: Reservation{DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:80")}}}
+	p := ipSourceObjects{cfg: Config{DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:80")}}}
 	for _, line := range []string{"dnat to 192.0.2.2:80", "DNAT --to-destination 192.0.2.2", "dnat to ip daddr map @endpoints", "redirect to :80"} {
 		if !p.dnatConflict(line) {
 			t.Errorf("missed DNAT conflict %q", line)
@@ -314,7 +314,7 @@ func TestDialerLegacyReservations(t *testing.T) {
 }
 
 func TestDialerInstallsOnlyPrivateObjects(t *testing.T) {
-	p := ipSourceObjects{cfg: Reservation{Table: 10001, Priority: 200, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:80")}}, token: "00000007000000000000000000000000"}
+	p := ipSourceObjects{cfg: Config{Table: 10001, Priority: 200, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:80")}}, token: "00000007000000000000000000000000"}
 	for _, verb := range []string{"add", "del"} {
 		wantRoute := []string{"-4", routeKind, verb, "local", "default", "dev", "lo", "table", "10001", "proto", "static", "metric", "7"}
 		wantRule := []string{"-4", "rule", verb, priorityField, "200", "fwmark", "0x4/0x4", "ipproto", "tcp", "lookup", "10001", "protocol", "128"}
@@ -356,7 +356,7 @@ func TestDialerLostAcknowledgement(t *testing.T) {
 func TestDialerUndoBesideNewDNAT(t *testing.T) {
 	ctx := t.Context()
 	f := &returnFixture{}
-	r := returnObjects{driver: f, state: sourceJournal{Config: fixtureReservation()}, save: func(sourceJournal) error { return nil }}
+	r := returnObjects{driver: f, state: sourceJournal{Config: fixtureConfig()}, save: func(sourceJournal) error { return nil }}
 	if _, err := r.install(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +390,7 @@ func TestDialerUndoBesideNewDNAT(t *testing.T) {
 }
 
 func TestDialerReadsPrivateTableDespiteForeignConflict(t *testing.T) {
-	p := ipSourceObjects{cfg: Reservation{Table: 123, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}}
+	p := ipSourceObjects{cfg: Config{Table: 123, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}}
 	own := "table inet sourcereturn_123 { # handle 1\n}\n"
 	for _, rule := range []string{"dnat to 192.0.2.1:80", "meta mark set 4"} {
 		external := "table inet external { # handle 2\n chain main { # handle 1\n " + rule + " # handle 3\n }\n}\n"
