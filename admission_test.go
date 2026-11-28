@@ -159,7 +159,7 @@ func TestUnopenedDialer(t *testing.T) {
 	if _, err := d.DialContext(t.Context(), netip.Addr{}, netip.AddrPort{}); !errors.Is(err, net.ErrClosed) {
 		t.Fatal(err)
 	}
-	if !supported {
+	if requirePlatform() != nil {
 		if _, err := Open(t.Context(), Config{}); !errors.Is(err, errors.ErrUnsupported) {
 			t.Fatal(err)
 		}

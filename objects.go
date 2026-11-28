@@ -115,24 +115,7 @@ func (r *returnObjects) undo(ctx context.Context) error {
 		if r.state.Owned[i] == "" && r.state.Pending != i+1 {
 			continue
 		}
-		observed, err := r.driver.inspect(ctx)
-		now := observed.objects
-		switch {
-		case err != nil:
-		case now[i] == "":
-		case now[i] != r.state.Owned[i] && (r.state.Pending != i+1 || !r.driver.owns(i, now[i])):
-			err = fmt.Errorf("%w: retained %s with unverified owner or content", ErrConflict, objectName(i))
-		default:
-			err = r.driver.remove(ctx, i, now[i])
-			if err == nil {
-				var after sourceInspection
-				after, err = r.driver.inspect(ctx)
-				if err == nil && after.objects[i] != "" {
-					err = fmt.Errorf("%w: %s still present after removal", ErrConflict, objectName(i))
-				}
-			}
-		}
-		if err != nil {
+		if err := r.removeOwned(ctx, i); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -140,11 +123,38 @@ func (r *returnObjects) undo(ctx context.Context) error {
 		if r.state.Pending == i+1 {
 			r.state.Pending = 0
 		}
-		if err = r.save(r.state); err != nil {
+		if err := r.save(r.state); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// removeOwned deletes object i when it is still the one this process owns,
+// then reads it back. An object that is already gone counts as removed.
+func (r *returnObjects) removeOwned(ctx context.Context, i int) error {
+	observed, err := r.driver.inspect(ctx)
+	if err != nil {
+		return err
+	}
+	now := observed.objects[i]
+	switch {
+	case now == "":
+		return nil
+	case now != r.state.Owned[i] && (r.state.Pending != i+1 || !r.driver.owns(i, now)):
+		return fmt.Errorf("%w: retained %s with unverified owner or content", ErrConflict, objectName(i))
+	}
+	if err = r.driver.remove(ctx, i, now); err != nil {
+		return err
+	}
+	after, err := r.driver.inspect(ctx)
+	if err != nil {
+		return err
+	}
+	if after.objects[i] != "" {
+		return fmt.Errorf("%w: %s still present after removal", ErrConflict, objectName(i))
+	}
+	return nil
 }
 
 // release also withdraws owned routing objects when mark cleanup is

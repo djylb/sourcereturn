@@ -105,17 +105,17 @@ type sourceHost interface {
 // Dialer owns the host claim, reverse routing and all dial sockets. Its methods
 // are safe for concurrent use. Use Open to obtain a live dialer and keep its pointer.
 type Dialer struct {
-	mu         sync.Mutex
-	cleanupMu  sync.Mutex
 	cleanupErr error
+	fault      error
 	host       sourceHost
 	cfg        Config
 	scope      *lifecycle.Scope
 	done       chan struct{}
-	doneOnce   sync.Once
-	pending    sync.WaitGroup
 	live       map[*sourceConn]struct{}
-	fault      error
+	pending    sync.WaitGroup
+	doneOnce   sync.Once
+	mu         sync.Mutex
+	cleanupMu  sync.Mutex
 	closed     bool
 }
 
@@ -143,8 +143,8 @@ func (c *sourceConn) CloseWrite() error {
 // The context bounds startup. The caller closes the dialer after stopping
 // the service.
 func Open(ctx context.Context, cfg Config) (*Dialer, error) {
-	if !supported {
-		return nil, fmt.Errorf("sourcereturn: requires Linux: %w", errors.ErrUnsupported)
+	if err := requirePlatform(); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -220,7 +220,7 @@ func (s *Dialer) finish() { s.doneOnce.Do(func() { close(s.done) }) }
 // runtime conflict or Close, and its host cleanup attempt has finished.
 func (s *Dialer) Done() <-chan struct{} { return s.done }
 
-// Status reports a stopped watcher or an explicitly closed return path.
+// Err reports a stopped watcher or an explicitly closed return path.
 func (s *Dialer) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

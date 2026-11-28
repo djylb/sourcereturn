@@ -10,9 +10,12 @@ import (
 	"path/filepath"
 )
 
-const supported = false
+// requirePlatform rejects every operation: source return needs Linux.
+func requirePlatform() error {
+	return fmt.Errorf("sourcereturn: requires Linux: %w", errors.ErrUnsupported)
+}
 
-func openSourceHost(context.Context, Config) (sourceHost, error) {
+func openSourceHost(_ context.Context, _ Config) (sourceHost, error) {
 	return nil, errors.ErrUnsupported
 }
 

@@ -153,12 +153,13 @@ func (p *ipSourceObjects) nftRules(yield func(string)) {
 }
 
 func (p *ipSourceObjects) nftScript() string {
-	var b strings.Builder
 	name := p.name()
-	fmt.Fprintf(&b, "create table inet %s { comment \"%s\"; }\n", name, p.token)
-	fmt.Fprintf(&b, "add chain inet %s reply { type route hook output priority mangle; policy accept; }\n", name)
-	p.nftRules(func(rule string) { fmt.Fprintf(&b, "add rule inet %s reply %s\n", name, rule) })
-	return b.String()
+	lines := []string{
+		fmt.Sprintf("create table inet %s { comment \"%s\"; }", name, p.token),
+		fmt.Sprintf("add chain inet %s reply { type route hook output priority mangle; policy accept; }", name),
+	}
+	p.nftRules(func(rule string) { lines = append(lines, fmt.Sprintf("add rule inet %s reply %s", name, rule)) })
+	return strings.Join(lines, "\n") + "\n"
 }
 
 // owns checks every attribute before accepting readback or recovering a
@@ -222,8 +223,9 @@ func (p *ipSourceObjects) ownsNFT(snapshot string) bool {
 			}
 		}
 	}
+	head := fmt.Sprintf("table inet %s {\ncomment %q\nchain reply {\ntype route hook output priority mangle; policy accept;\n", p.name(), p.token)
 	var want strings.Builder
-	fmt.Fprintf(&want, "table inet %s {\ncomment %q\nchain reply {\ntype route hook output priority mangle; policy accept;\n", p.name(), p.token)
+	want.WriteString(head)
 	p.nftRules(func(rule string) { want.WriteString(rule + "\n") })
 	want.WriteString("}\n}\n")
 	return normalizeNFT(snapshot) == normalizeNFT(want.String())

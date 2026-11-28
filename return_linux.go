@@ -23,10 +23,10 @@ import (
 	"github.com/djylb/cfgfile/statefile"
 )
 
-const (
-	supported      = true
-	commandTimeout = 4 * time.Second
-)
+const commandTimeout = 4 * time.Second
+
+// requirePlatform reports whether this build can manage source return; Linux always can.
+func requirePlatform() error { return nil }
 
 type linuxSourceHost struct {
 	mu sync.Mutex
