@@ -11,6 +11,9 @@ import (
 )
 
 func TestRecoveryOnUnsupportedPlatform(t *testing.T) {
+	if _, err := Open(t.Context(), Config{}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	if err := Recover(t.Context(), dir); !errors.Is(err, errors.ErrUnsupported) || !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal(err)

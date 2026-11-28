@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -21,12 +22,10 @@ import (
 	"time"
 
 	"github.com/djylb/cfgfile/statefile"
+	"github.com/djylb/lifecycle"
 )
 
 const commandTimeout = 4 * time.Second
-
-// requirePlatform reports whether this build can manage source return; Linux always can.
-func requirePlatform() error { return nil }
 
 type linuxSourceHost struct {
 	mu sync.Mutex
@@ -50,6 +49,78 @@ func sourceClaim(ctx context.Context, files statefile.OSFS) (func(), error) {
 		return nil, fmt.Errorf("state directory claim: %w", err)
 	}
 	return func() { _ = lock.Close(); _ = l.Close() }, nil
+}
+
+// Open completes host preflight and installation before it admits dials.
+// The context bounds startup. The caller closes the dialer after stopping
+// the service.
+func Open(ctx context.Context, cfg Config) (*Dialer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.CheckInterval == 0 {
+		cfg.CheckInterval = time.Second
+	}
+	if cfg.InterfaceAddrs == nil {
+		cfg.InterfaceAddrs = SystemInterfaceAddrs
+	}
+	cfg.DedicatedTargets = slices.Clone(cfg.DedicatedTargets)
+	h, err := openSourceHost(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	s := &Dialer{host: h, cfg: cfg, live: make(map[*sourceConn]struct{}), done: make(chan struct{}),
+		scope: lifecycle.New(context.WithoutCancel(ctx), lifecycle.CancelOnError())}
+	if err = s.scope.Go("sourcereturn monitor", s.watch); err != nil {
+		s.scope.Close(err)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		return nil, errors.Join(err, h.close(cleanup))
+	}
+	return s, nil
+}
+
+func (s *Dialer) watch(ctx context.Context) error {
+	tick := time.NewTicker(s.cfg.CheckInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+			restored, err := s.host.check(ctx)
+			if ctx.Err() != nil {
+				return nil
+			}
+			switch {
+			case err != nil:
+				s.withdraw(ctx, err)
+				slog.Error("sourcereturn stopped", "error", s.Err())
+				return nil
+			case restored:
+				slog.Warn("sourcereturn restored missing owned objects")
+			}
+		}
+	}
+}
+
+// A runtime conflict fences this reservation.
+// Fence admissions before waiting for pending sockets, then release every
+// object whose ownership can still be verified.
+func (s *Dialer) withdraw(ctx context.Context, cause error) {
+	s.mu.Lock()
+	s.fault = cause
+	s.stopLocked()
+	s.mu.Unlock()
+	s.scope.Close(nil)
+	s.pending.Wait()
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	_ = s.closeHost(cleanup) // Err retains both the conflict and any cleanup failure.
+	s.finish()
 }
 
 func openSourceHost(ctx context.Context, c Config) (sourceHost, error) {
@@ -94,7 +165,13 @@ func openSourceHost(ctx context.Context, c Config) (sourceHost, error) {
 	return h, nil
 }
 
-func recoverHost(ctx context.Context, stateDir string) error {
+// Recover releases host state left by a crashed Dialer whose journal is in
+// stateDir. Call it at startup, before Open, in the original network
+// namespace; also call it when the feature has been disabled so stale state
+// is removed. It is idempotent: a missing journal in an absolute directory
+// returns nil on Linux. A relative stateDir matches ErrInvalid. On other
+// operating systems it returns an error matching errors.ErrUnsupported.
+func Recover(ctx context.Context, stateDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

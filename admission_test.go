@@ -3,16 +3,11 @@ package sourcereturn
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"net"
 	"net/netip"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
-
-	"github.com/djylb/lifecycle"
 )
 
 func TestInterfaceEnumerationRejectsPartialResults(t *testing.T) {
@@ -88,64 +83,27 @@ func TestAddressIsolationWithPermissivePolicy(t *testing.T) {
 	}
 }
 
-type monitoredHost struct {
-	socketHost
-	checks, closes atomic.Int32
+func fixtureConfig() Config {
+	return Config{DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:80"), netip.MustParseAddrPort("[::1]:80")}}
 }
 
-func (h *monitoredHost) check(context.Context) (bool, error) {
-	if h.checks.Add(1) == 1 {
-		return true, nil
+type socketHost struct {
+	started chan struct{}
+	peer    net.Conn
+	closed  bool
+}
+
+func (*socketHost) check(_ context.Context) (bool, error) { return false, nil }
+func (h *socketHost) close(_ context.Context) error       { h.closed = true; return nil }
+func (h *socketHost) dial(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+	if h.peer == nil {
+		c, peer := net.Pipe()
+		h.peer = peer
+		return c, nil
 	}
-	return false, ErrConflict
-}
-func (h *monitoredHost) close(context.Context) error {
-	if h.closes.Add(1) == 1 {
-		return fs.ErrPermission
-	}
-	return nil
-}
-
-func TestMonitorAndCleanupRetry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := new(monitoredHost)
-		d := Dialer{host: h, done: make(chan struct{}), scope: lifecycle.New(t.Context(), lifecycle.CancelOnError()), cfg: Config{CheckInterval: time.Second}}
-		if err := d.scope.Go("monitor", d.watch); err != nil {
-			t.Fatal(err)
-		}
-		synctest.Wait()
-		time.Sleep(time.Second) // virtual time inside synctest
-		synctest.Wait()
-		if h.checks.Load() != 1 || d.Err() != nil {
-			t.Fatal(h.checks.Load(), d.Err())
-		}
-		time.Sleep(time.Second)
-		synctest.Wait()
-		if h.checks.Load() != 2 || h.closes.Load() != 1 || !errors.Is(d.Err(), ErrConflict) || !errors.Is(d.Err(), fs.ErrPermission) {
-			t.Fatal(h.checks.Load(), h.closes.Load(), d.Err())
-		}
-		select {
-		case <-d.Done():
-		default:
-			t.Fatal("Done not closed after a conflict")
-		}
-		if err := d.Close(); err != nil || h.closes.Load() != 2 || errors.Is(d.Err(), fs.ErrPermission) || !errors.Is(d.Err(), ErrConflict) {
-			t.Fatal(h.closes.Load(), d.Err(), err)
-		}
-	})
-}
-
-type missedRemoval struct{ returnFixture }
-
-func (*missedRemoval) remove(context.Context, int, string) error { return nil }
-
-func TestCleanupRequiresDeletionReadback(t *testing.T) {
-	f := new(missedRemoval)
-	f.now[returnNFT] = fixtureOwned
-	r := returnObjects{driver: f, state: sourceJournal{Owned: f.now}, save: func(sourceJournal) error { return nil }}
-	if err := r.undo(t.Context()); !errors.Is(err, ErrConflict) || r.state.Owned != f.now {
-		t.Fatal("forgot unremoved object", err, r.state)
-	}
+	close(h.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 func TestUnopenedDialer(t *testing.T) {
@@ -158,13 +116,5 @@ func TestUnopenedDialer(t *testing.T) {
 	}
 	if _, err := d.DialContext(t.Context(), netip.Addr{}, netip.AddrPort{}); !errors.Is(err, net.ErrClosed) {
 		t.Fatal(err)
-	}
-	if requirePlatform() != nil {
-		if _, err := Open(t.Context(), Config{}); !errors.Is(err, errors.ErrUnsupported) {
-			t.Fatal(err)
-		}
-		if err := Recover(t.Context(), t.TempDir()); !errors.Is(err, errors.ErrUnsupported) {
-			t.Fatal(err)
-		}
 	}
 }

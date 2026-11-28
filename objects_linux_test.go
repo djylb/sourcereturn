@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 package sourcereturn
 
 import (
@@ -14,10 +16,6 @@ import (
 
 	"github.com/djylb/lifecycle"
 )
-
-func fixtureConfig() Config {
-	return Config{DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:80"), netip.MustParseAddrPort("[::1]:80")}}
-}
 
 const (
 	fixtureOwned   = "owned"
@@ -197,25 +195,6 @@ func TestDialerOwnershipAndMasks(t *testing.T) {
 			t.Errorf("disjoint mark rejected in %q", s)
 		}
 	}
-}
-
-type socketHost struct {
-	started chan struct{}
-	peer    net.Conn
-	closed  bool
-}
-
-func (*socketHost) check(context.Context) (bool, error) { return false, nil }
-func (h *socketHost) close(context.Context) error       { h.closed = true; return nil }
-func (h *socketHost) dial(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
-	if h.peer == nil {
-		c, peer := net.Pipe()
-		h.peer = peer
-		return c, nil
-	}
-	close(h.started)
-	<-ctx.Done()
-	return nil, ctx.Err()
 }
 
 func TestDialerClosesPendingAndActiveDials(t *testing.T) {

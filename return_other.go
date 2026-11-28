@@ -10,16 +10,27 @@ import (
 	"path/filepath"
 )
 
-// requirePlatform rejects every operation: source return needs Linux.
-func requirePlatform() error {
-	return fmt.Errorf("sourcereturn: requires Linux: %w", errors.ErrUnsupported)
+// Open completes host preflight and installation before it admits dials.
+// The context bounds startup. The caller closes the dialer after stopping
+// the service.
+func Open(ctx context.Context, cfg Config) (*Dialer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	_ = cfg // Linux validates it; other platforms cannot open at all.
+	return nil, fmt.Errorf("sourcereturn: requires Linux: %w", errors.ErrUnsupported)
 }
 
-func openSourceHost(_ context.Context, _ Config) (sourceHost, error) {
-	return nil, errors.ErrUnsupported
-}
-
-func recoverHost(_ context.Context, stateDir string) error {
+// Recover releases host state left by a crashed Dialer whose journal is in
+// stateDir. Call it at startup, before Open, in the original network
+// namespace; also call it when the feature has been disabled so stale state
+// is removed. It is idempotent: a missing journal in an absolute directory
+// returns nil on Linux. A relative stateDir matches ErrInvalid. On other
+// operating systems it returns an error matching errors.ErrUnsupported.
+func Recover(ctx context.Context, stateDir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	unsupported := fmt.Errorf("sourcereturn: recovery requires Linux: %w", errors.ErrUnsupported)
 	if !filepath.IsAbs(stateDir) {
 		return unsupported

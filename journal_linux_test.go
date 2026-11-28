@@ -7,12 +7,13 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"errors"
-	"github.com/djylb/cfgfile/statefile"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/djylb/cfgfile/statefile"
 )
 
 func TestJournalIdentity(t *testing.T) {
