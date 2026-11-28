@@ -248,3 +248,16 @@ func (s *Dialer) Close() error {
 	s.finish()
 	return err
 }
+
+// Open completes host preflight and installation before it admits dials.
+// The context bounds startup. The caller closes the dialer after stopping
+// the service.
+func Open(ctx context.Context, cfg Config) (*Dialer, error) { return open(ctx, cfg) }
+
+// Recover releases host state left by a crashed Dialer whose journal is in
+// stateDir. Call it at startup, before Open, in the original network
+// namespace; also call it when the feature has been disabled so stale state
+// is removed. It is idempotent: a missing journal in an absolute directory
+// returns nil on Linux. A relative stateDir matches ErrInvalid. On other
+// operating systems it returns an error matching errors.ErrUnsupported.
+func Recover(ctx context.Context, stateDir string) error { return recoverState(ctx, stateDir) }

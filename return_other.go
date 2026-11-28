@@ -10,10 +10,8 @@ import (
 	"path/filepath"
 )
 
-// Open completes host preflight and installation before it admits dials.
-// The context bounds startup. The caller closes the dialer after stopping
-// the service.
-func Open(ctx context.Context, cfg Config) (*Dialer, error) {
+// open is the platform implementation of Open.
+func open(ctx context.Context, cfg Config) (*Dialer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -21,13 +19,8 @@ func Open(ctx context.Context, cfg Config) (*Dialer, error) {
 	return nil, fmt.Errorf("sourcereturn: requires Linux: %w", errors.ErrUnsupported)
 }
 
-// Recover releases host state left by a crashed Dialer whose journal is in
-// stateDir. Call it at startup, before Open, in the original network
-// namespace; also call it when the feature has been disabled so stale state
-// is removed. It is idempotent: a missing journal in an absolute directory
-// returns nil on Linux. A relative stateDir matches ErrInvalid. On other
-// operating systems it returns an error matching errors.ErrUnsupported.
-func Recover(ctx context.Context, stateDir string) error {
+// recoverState is the platform implementation of Recover.
+func recoverState(ctx context.Context, stateDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
