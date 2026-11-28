@@ -1,4 +1,4 @@
-github.com/djylb/cfgfile v0.0.0-20261128042136-5c0d69174c95 h1:QXFaTeThjJPH3CfPYr85ecvg7QkLyl65WQreF0zyY5w=
-github.com/djylb/cfgfile v0.0.0-20261128042136-5c0d69174c95/go.mod h1:KR2sdKsN/aN9/QIIy0gc/8mrwHU2MVWsFZAC1xbMw6M=
+github.com/djylb/cfgfile v0.0.0-20261128085711-46523adcd888 h1:ThM0BqVI+v144zae5XhLvkNwoStrEsgpetshm+Pze7s=
+github.com/djylb/cfgfile v0.0.0-20261128085711-46523adcd888/go.mod h1:GlSBRbLqgjwK/mPM7WM7q7svJ6icMzHwOY7iRM47I80=
 github.com/djylb/lifecycle v0.0.0-20261127164659-5bbfbb7a7498 h1:wo+xLYJD1zrZO2UHaQ2EaYA35sf9q90PBZ16F/50gC0=
 github.com/djylb/lifecycle v0.0.0-20261127164659-5bbfbb7a7498/go.mod h1:McCKtAsJJ1tbWGOXTgcSzON8LoELcxVDMTDIJ6CSGlg=
