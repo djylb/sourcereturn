@@ -1,5 +1,5 @@
-github.com/djylb/cfgfile v0.0.0-20261129050046-c981ecc7295b h1:USCjn21/s0OpfacpRQ00xV4JgMqQNrqi4v4w1h+PHMU=
-github.com/djylb/cfgfile v0.0.0-20261129050046-c981ecc7295b/go.mod h1:xevESywWswJFGzwkwB5OXFpCSBQG4d4eH30bZMB6e2g=
+github.com/djylb/cfgfile v0.0.0-20261129053348-58836b8ce5e9 h1:86Y3m+9ZZmnSHBNurm898XurTOxmGuQ/c0B9zoRTkWs=
+github.com/djylb/cfgfile v0.0.0-20261129053348-58836b8ce5e9/go.mod h1:xevESywWswJFGzwkwB5OXFpCSBQG4d4eH30bZMB6e2g=
 github.com/djylb/lifecycle v0.0.0-20261129050627-cab0bb83838f h1:/rIn2qgmV/08cJdJuz7fMooUi6r1FwAg/rlzNQMg5JI=
 github.com/djylb/lifecycle v0.0.0-20261129050627-cab0bb83838f/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208 h1:VRHupVE4bEfCcKuNoNI+Y0jz44jQ9e3R4DSuXSNUCsE=
