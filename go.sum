@@ -1,6 +1,6 @@
-github.com/djylb/cfgfile v0.0.0-20261129073929-2910273fbe83 h1:eMjB8ijWhAnzfLOLDSvJzBhl8zOPXxEL7mQkoWO/DkY=
-github.com/djylb/cfgfile v0.0.0-20261129073929-2910273fbe83/go.mod h1:GjfYqDQdhKkioS2yRgfazUzU/i5Y+bthAOg3J7U8138=
-github.com/djylb/lifecycle v0.0.0-20261129073351-ea35518c67ed h1:7ap6m6KafD3ATMu3XzxGQQ3XLzRcAShVhYrYi7mdShc=
-github.com/djylb/lifecycle v0.0.0-20261129073351-ea35518c67ed/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
+github.com/djylb/cfgfile v0.0.0-20261129133227-4a3ab6aac3e2 h1:wuxYxPXWmyF5JVhrByU9UhT1m80wSqggLcU6/oI8DSs=
+github.com/djylb/cfgfile v0.0.0-20261129133227-4a3ab6aac3e2/go.mod h1:Tnk/L8NxNBXeuHBehsKI1JKy0HQB9VNDu7k04/T+mWw=
+github.com/djylb/lifecycle v0.0.0-20261129133208-b695f1dda904 h1:WGGCAeMsa67Q6OdQNTpoOq3l+5hO6V2P6z7I6sb9YpI=
+github.com/djylb/lifecycle v0.0.0-20261129133208-b695f1dda904/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208 h1:VRHupVE4bEfCcKuNoNI+Y0jz44jQ9e3R4DSuXSNUCsE=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
