@@ -3,8 +3,8 @@ module github.com/djylb/sourcereturn
 go 1.27
 
 require (
-	github.com/djylb/cfgfile v0.0.0-20261205173758-6a2d679695ea
-	github.com/djylb/lifecycle v0.0.0-20261205173731-3e5a5bb8d906
+	github.com/djylb/cfgfile v0.0.0-20261214061353-00a93096a010
+	github.com/djylb/lifecycle v0.0.0-20261214061345-f58d1a511b48
 )
 
-require github.com/djylb/timeshim v0.0.0-20261205172209-dd4a81d840f3 // indirect
+require github.com/djylb/timeshim v0.0.0-20261210142930-56de6c86212d // indirect
