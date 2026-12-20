@@ -382,3 +382,13 @@ func TestDialerReadsPrivateTableDespiteForeignConflict(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenRequiresDirectory(t *testing.T) {
+	c := fixtureConfig()
+	c.StateDir = ""
+	c.Table, c.Priority, c.MarkBit = 256, 200, 4
+	c.AllowSource = func(netip.Addr) bool { return true }
+	if _, err := Open(t.Context(), c); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("missing state directory: %v", err)
+	}
+}

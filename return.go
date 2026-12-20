@@ -62,8 +62,8 @@ type Config struct {
 	MarkBit uint32
 }
 
-// Validate checks the static configuration before host preflight.
-// Errors match ErrInvalid.
+// Validate checks the configuration without inspecting the host or calling
+// either callback. StateDir may be empty until Open. Errors match ErrInvalid.
 func (c Config) Validate() error {
 	if c.AllowSource == nil {
 		return fmt.Errorf("%w: a source authorization policy is required", ErrInvalid)
@@ -75,8 +75,11 @@ func (c Config) validateResources() error {
 	if c.CheckInterval < 0 {
 		return fmt.Errorf("%w: negative check interval", ErrInvalid)
 	}
-	if len(c.DedicatedTargets) == 0 || !filepath.IsAbs(c.StateDir) {
-		return fmt.Errorf("%w: an absolute state directory and dedicated TCP endpoints are required", ErrInvalid)
+	if c.StateDir != "" && !filepath.IsAbs(c.StateDir) {
+		return fmt.Errorf("%w: state directory must be absolute", ErrInvalid)
+	}
+	if len(c.DedicatedTargets) == 0 {
+		return fmt.Errorf("%w: dedicated TCP endpoints are required", ErrInvalid)
 	}
 	if c.Table == 0 || c.Table >= 252 && c.Table <= 255 || c.Priority == 0 || c.Priority >= 32766 {
 		return fmt.Errorf("%w: a private routing table and priority before main are required", ErrInvalid)

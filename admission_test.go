@@ -118,3 +118,18 @@ func TestUnopenedDialer(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestValidateBeforeStateDirectorySelection(t *testing.T) {
+	c := fixtureConfig()
+	c.StateDir = ""
+	c.Table, c.Priority, c.MarkBit = 256, 200, 4
+	c.AllowSource = func(netip.Addr) bool { t.Fatal("called source policy"); return false }
+	c.InterfaceAddrs = func() ([]netip.Addr, error) { t.Fatal("enumerated interfaces"); return nil, nil }
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c.MarkBit = 3
+	if !errors.Is(c.Validate(), ErrInvalid) {
+		t.Fatal("accepted multiple mark bits before directory selection")
+	}
+}

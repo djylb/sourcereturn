@@ -59,6 +59,9 @@ func open(ctx context.Context, cfg Config) (*Dialer, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.StateDir == "" {
+		return nil, fmt.Errorf("%w: a state directory is required", ErrInvalid)
+	}
 	if cfg.CheckInterval == 0 {
 		cfg.CheckInterval = time.Second
 	}
