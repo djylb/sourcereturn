@@ -35,13 +35,13 @@ func TestConfigBoundaries(t *testing.T) {
 	}
 	for _, change := range []func(*Config){
 		func(r *Config) { r.CheckInterval = -time.Second }, func(r *Config) { r.StateDir = filepath.Join("relative", "dir") },
-		func(r *Config) { r.AllowSource = nil }, func(r *Config) { r.MarkBit = 0 },
-		func(r *Config) { r.DedicatedTargets = append(r.DedicatedTargets, r.DedicatedTargets[0]) },
+		func(r *Config) { r.AllowSource = nil }, func(r *Config) { r.MarkBit = 3 },
+		func(r *Config) { r.DedicatedTCP = append(r.DedicatedTCP, r.DedicatedTCP[0]) },
 		func(r *Config) {
-			r.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1%lo]:80")}
+			r.DedicatedTCP = []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1%lo]:80")}
 		},
-		func(r *Config) { r.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[ff02::1]:80")} },
-		func(r *Config) { r.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[::]:80")} },
+		func(r *Config) { r.DedicatedTCP = []netip.AddrPort{netip.MustParseAddrPort("[ff02::1]:80")} },
+		func(r *Config) { r.DedicatedTCP = []netip.AddrPort{netip.MustParseAddrPort("[::]:80")} },
 	} {
 		r := c
 		change(&r)
@@ -56,7 +56,7 @@ func TestAddressIsolationWithPermissivePolicy(t *testing.T) {
 	v6 := netip.MustParseAddrPort("[2001:db8::1]:80")
 	h := new(socketHost)
 	local := []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.2"), netip.MustParseAddr("2001:db8::2")}
-	d := Dialer{host: h, done: make(chan struct{}), cfg: Config{DedicatedTargets: []netip.AddrPort{v4, v6}, AllowSource: func(netip.Addr) bool { return true }, InterfaceAddrs: func() ([]netip.Addr, error) { return local, nil }}}
+	d := Dialer{host: h, done: make(chan struct{}), cfg: Config{DedicatedTCP: []netip.AddrPort{v4, v6}, AllowSource: func(netip.Addr) bool { return true }, InterfaceAddrs: func() ([]netip.Addr, error) { return local, nil }}}
 	for _, pair := range []struct {
 		src string
 		dst netip.AddrPort
@@ -84,7 +84,7 @@ func TestAddressIsolationWithPermissivePolicy(t *testing.T) {
 }
 
 func fixtureConfig() Config {
-	return Config{DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:80"), netip.MustParseAddrPort("[::1]:80")}}
+	return Config{DedicatedTCP: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:80"), netip.MustParseAddrPort("[::1]:80")}}
 }
 
 type socketHost struct {
@@ -131,5 +131,13 @@ func TestValidateBeforeStateDirectorySelection(t *testing.T) {
 	c.MarkBit = 3
 	if !errors.Is(c.Validate(), ErrInvalid) {
 		t.Fatal("accepted multiple mark bits before directory selection")
+	}
+}
+
+func TestAutomaticResources(t *testing.T) {
+	c := fixtureConfig()
+	c.AllowSource = func(netip.Addr) bool { return true }
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 )
@@ -35,3 +36,28 @@ func recoverState(ctx context.Context, stateDir string) error {
 	}
 	return fmt.Errorf("%w: journal requires recovery in the original Linux network namespace", errors.ErrUnsupported)
 }
+
+func preview(ctx context.Context, _ Config, _ []netip.Addr) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return failedReport(err)
+	}
+	return failedReport(errors.ErrUnsupported)
+}
+
+func inspectCleanup(stateDir string) (CleanupStatus, error) {
+	if !filepath.IsAbs(stateDir) {
+		return CleanupStatus{}, ErrInvalid
+	}
+	_, err := os.Lstat(filepath.Join(stateDir, returnJournal))
+	if errors.Is(err, os.ErrNotExist) {
+		return CleanupStatus{}, nil
+	}
+	return CleanupStatus{Pending: true}, errors.Join(errors.ErrUnsupported, err)
+}
+
+func (*Dialer) openUDP(context.Context, netip.AddrPort, []netip.AddrPort, []netip.Addr) (UDPFlow, error) {
+	return nil, errors.ErrUnsupported
+}
+
+func (*Dialer) setUDP(context.Context, []netip.AddrPort) error { return errors.ErrUnsupported }
+func removeUDPGuard(context.Context, string) error             { return errors.ErrUnsupported }

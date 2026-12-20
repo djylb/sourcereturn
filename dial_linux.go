@@ -8,34 +8,13 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"strconv"
 	"syscall"
 )
 
 func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target netip.AddrPort) (net.Conn, error) {
-	// Consult the same kernel FIB lookup as outbound path diagnostics.
-	// The ordinary reply must go to a unicast route and only the marked
-	// reply may use the private local table. A local interface address
-	// (including an address added since startup) thus cannot be borrowed.
-	for _, mark := range []uint32{0, h.state.Config.MarkBit} {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		rows, err := ipRecords(ctx, familyArg(source.Is6()), routeKind, "get", "fibmatch", source.String(), "from", target.Addr().String(), "mark", strconv.FormatUint(uint64(mark), 10), "ipproto", tcpProtocol)
-		if err != nil {
-			return nil, fmt.Errorf("return route from %s: %w", target, err)
-		}
-		if len(rows) != 1 || rows[0].field("dst") == "" {
-			return nil, fmt.Errorf("%w: ambiguous return route", ErrConflict)
-		}
-		route := rows[0]
-		if mark == 0 {
-			if route.field("type") != "" && !route.named("type", "unicast", "1") {
-				return nil, fmt.Errorf("%w: source has no independent unicast return route", ErrConflict)
-			}
-		} else if table, e := route.number("table"); e != nil || table != h.state.Config.Table || !route.named("type", "local", "2") || route.field("dev") != "lo" {
-			return nil, fmt.Errorf("%w: marked TCP reply does not use the dedicated local table", ErrConflict)
-		}
+	resources := h.routing
+	if err := checkRoutes(ctx, source, target, tcpProtocol, resources); err != nil {
+		return nil, err
 	}
 	network := "tcp4"
 	if source.Is6() {
@@ -43,7 +22,7 @@ func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target ne
 	}
 	d := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(source, 0)), Control: func(_, _ string, raw syscall.RawConn) error {
 		var sockErr error
-		err := raw.Control(func(fd uintptr) { sockErr = configureSocket(int(fd), source.Is6(), h.state.Config.MarkBit) })
+		err := raw.Control(func(fd uintptr) { sockErr = configureSocket(int(fd), source.Is6(), resources.MarkBit) })
 		return errors.Join(err, sockErr)
 	}}
 	return d.DialContext(ctx, network, target.String())
@@ -58,7 +37,7 @@ func configureSocket(fd int, v6 bool, bit uint32) error {
 		level, option = syscall.IPPROTO_IPV6, ipv6Transparent
 	}
 	if err := syscall.SetsockoptInt(fd, level, option, 1); err != nil {
-		return fmt.Errorf("enable transparent TCP: %w", err)
+		return fmt.Errorf("enable transparent socket: %w", err)
 	}
 	mark, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK)
 	if err != nil {
@@ -70,14 +49,21 @@ func configureSocket(fd int, v6 bool, bit uint32) error {
 	return nil
 }
 
-func probeSocket(v6 bool, bit uint32) error {
+func probeSocket(v6 bool, bit uint32, protocol string) error {
 	family := syscall.AF_INET
 	if v6 {
 		family = syscall.AF_INET6
 	}
-	fd, err := syscall.Socket(family, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, syscall.IPPROTO_TCP)
+	kind := syscall.SOCK_STREAM
+	if protocol == udpProtocol {
+		kind = syscall.SOCK_DGRAM
+	}
+	fd, err := syscall.Socket(family, kind|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
+	}
+	if protocol == udpProtocol {
+		return errors.Join(configureUDP(fd, v6, bit), syscall.Close(fd))
 	}
 	return errors.Join(configureSocket(fd, v6, bit), syscall.Close(fd))
 }

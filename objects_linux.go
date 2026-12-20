@@ -29,6 +29,8 @@ func objectName(index int) string {
 // decisions: a conflict fences admission but cannot erase readback of
 // the private objects we still have to release.
 type sourceInspection struct {
+	guard    string
+	used     *inventory
 	objects  sourceObjects
 	conflict error
 }
@@ -41,6 +43,8 @@ type objectDriver interface {
 }
 
 type sourceJournal struct {
+	Guard     udpGuard
+	Next      *udpChange
 	Namespace string
 	Config    Config
 	Token     string
@@ -48,8 +52,12 @@ type sourceJournal struct {
 	// Pending records the create before its acknowledgement. A process
 	// death before readback never justifies deletion by shape alone.
 	Pending int // object index plus one, or zero
+	// Preferred conveys no ownership. Guard survives normal cleanup.
+	Preferred Resources
 	// Active means this plan may have labelled conntrack entries.
 	Active bool
+	// Extra families acquired by live updates stay routed until shutdown.
+	Routed [2]bool
 }
 
 type returnObjects struct {
@@ -63,18 +71,23 @@ func (r *returnObjects) install(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return r.installObserved(ctx, observed)
+}
+
+func (r *returnObjects) installObserved(ctx context.Context, observed sourceInspection) (bool, error) {
+	var err error
 	if observed.conflict != nil {
 		return false, observed.conflict
 	}
 	now := observed.objects
 	for i, s := range now {
 		if s != "" && s != r.state.Owned[i] {
-			return false, fmt.Errorf("%w: %s occupied or replaced", ErrConflict, objectName(i))
+			return false, r.ownerConflict(i, "occupied or replaced")
 		}
 	}
 	restored := false
 	for i, s := range now {
-		if s != "" || !r.state.Config.wants(i) {
+		if s != "" || !r.state.wants(i) {
 			continue
 		}
 		r.state.Pending = i + 1
@@ -89,7 +102,7 @@ func (r *returnObjects) install(ctx context.Context) (bool, error) {
 			return restored, e
 		}
 		if !r.driver.owns(i, updated.objects[i]) {
-			return restored, fmt.Errorf("%w: %s failed ownership verification after add", ErrConflict, objectName(i))
+			return restored, r.ownerConflict(i, "failed verification after add")
 		}
 		r.state.Owned[i] = updated.objects[i]
 		r.state.Pending = 0
@@ -104,7 +117,7 @@ func (r *returnObjects) install(ctx context.Context) (bool, error) {
 		// of a rule or route that was replaced while we were adding it.
 		now[i] = updated.objects[i]
 		if updated.objects != now {
-			return true, fmt.Errorf("%w: objects changed during installation", ErrConflict)
+			return true, conflict(ErrOwnerConflict, "objects changed during installation")
 		}
 		restored = true
 	}
@@ -144,7 +157,7 @@ func (r *returnObjects) removeOwned(ctx context.Context, i int) error {
 	case now == "":
 		return nil
 	case now != r.state.Owned[i] && (r.state.Pending != i+1 || !r.driver.owns(i, now)):
-		return fmt.Errorf("%w: retained %s with unverified owner or content", ErrConflict, objectName(i))
+		return r.ownerConflict(i, "retained due to unverified owner or content")
 	}
 	if err = r.driver.remove(ctx, i, now); err != nil {
 		return err
@@ -154,7 +167,7 @@ func (r *returnObjects) removeOwned(ctx context.Context, i int) error {
 		return err
 	}
 	if after.objects[i] != "" {
-		return fmt.Errorf("%w: %s still present after removal", ErrConflict, objectName(i))
+		return r.ownerConflict(i, "still present after removal")
 	}
 	return nil
 }
@@ -171,7 +184,7 @@ func (r *returnObjects) release(ctx context.Context, clearMarks func(verified bo
 		} else {
 			verified := observed.conflict == nil && observed.objects == r.state.Owned
 			for i, s := range r.state.Owned {
-				verified = verified && (!r.state.Config.wants(i) || s != "")
+				verified = verified && (!r.state.wants(i) || s != "")
 			}
 			markErr = clearMarks(verified)
 			if markErr == nil {
@@ -181,4 +194,13 @@ func (r *returnObjects) release(ctx context.Context, clearMarks func(verified bo
 		}
 	}
 	return errors.Join(markErr, r.undo(ctx))
+}
+
+func (r *returnObjects) ownerConflict(i int, detail string) error {
+	c := r.state.Config
+	return conflict(ErrOwnerConflict, fmt.Sprintf("%s (table %d, priority %d) %s", objectName(i), c.Table, c.Priority, detail))
+}
+
+func (j *sourceJournal) wants(i int) bool {
+	return j.Config.wants(i) || i < returnNFT && j.Routed[i/returnRoute6]
 }

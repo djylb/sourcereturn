@@ -40,9 +40,9 @@ func ExampleConfig_Validate() {
 	}
 	client := netip.MustParseAddr("2001:db8::2")
 	r := sourcereturn.Config{
-		StateDir: dir, Table: 10001, Priority: 200, MarkBit: 4,
-		DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("[::1]:8080")},
-		AllowSource:      func(addr netip.Addr) bool { return addr == client },
+		StateDir: dir, Reserved: sourcereturn.Reservations{MarkMask: 4},
+		DedicatedTCP: []netip.AddrPort{netip.MustParseAddrPort("[::1]:8080")},
+		AllowSource:  func(addr netip.Addr) bool { return addr == client },
 	}
 	fmt.Println(r.Validate())
 	fmt.Println(errors.Is((sourcereturn.Config{}).Validate(), sourcereturn.ErrInvalid))

@@ -7,7 +7,7 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"errors"
-	"io/fs"
+
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +35,9 @@ func TestJournalIdentity(t *testing.T) {
 		{"invalid boot id", func(j *sourceJournal) { j.Namespace = strings.Repeat("?", 36) + "/" + ns }, ErrInvalid},
 		{"invalid namespace", func(j *sourceJournal) { j.Namespace = strings.TrimSpace(string(boot)) + "/elsewhere" }, ErrInvalid},
 		{"old boot", func(j *sourceJournal) { j.Namespace = "00000000-0000-0000-0000-000000000000/" + ns }, nil},
+		{"unresolved table", func(j *sourceJournal) { j.Config.Table = 0 }, ErrInvalid},
+		{"unresolved priority", func(j *sourceJournal) { j.Config.Priority = 0 }, ErrInvalid},
+		{"unresolved mark", func(j *sourceJournal) { j.Config.MarkBit = 0 }, ErrInvalid},
 		{"invalid token", func(j *sourceJournal) { j.Token = "0" }, ErrInvalid},
 		{"invalid pending", func(j *sourceJournal) { j.Pending = len(sourceObjects{}) + 1 }, ErrInvalid},
 		{"mismatched directory", func(j *sourceJournal) { j.Config.StateDir = filepath.Dir(j.Config.StateDir) }, ErrInvalid},
@@ -60,8 +63,8 @@ func TestJournalIdentity(t *testing.T) {
 			}
 			content, e := os.ReadFile(file) //nolint:gosec // The journal is a fixture under t.TempDir.
 			if tc.want == nil {
-				if !errors.Is(e, fs.ErrNotExist) {
-					t.Fatal(e)
+				if status, err := InspectCleanup(dir); err != nil || status.Pending || status.Resources != j.Config.resources() {
+					t.Fatal(status, err)
 				}
 			} else if e != nil || !bytes.Equal(b.Bytes(), content) {
 				t.Fatal("modified foreign or corrupt journal", e)

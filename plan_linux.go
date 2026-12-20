@@ -4,7 +4,9 @@ package sourcereturn
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -12,8 +14,9 @@ import (
 )
 
 const (
+	localName     = "local"
+	allSources    = "all"
 	priorityField = "priority"
-	tcpProtocol   = "tcp"
 	markField     = "mark"
 	markOption    = "--mark"
 	routeKind     = "route"
@@ -48,11 +51,12 @@ func (r ipRecord) number(k string) (uint32, error) {
 
 // Recognize explicit reads and set/clear operations with disjoint masks.
 // Other operations, including a whole-mark copy, cannot be proven safe.
-func nftMarkConflict(line string, bit uint32) bool {
+func nftMarkMask(line string) uint32 {
+	var mask uint32
 	fields := strings.Fields(line)
 	for i, t := range fields {
 		if t == "xt" || t == "bpf" || t == "zone" && i > 0 && fields[i-1] == "ct" {
-			return true
+			return math.MaxUint32
 		}
 		if t != markField {
 			continue
@@ -60,28 +64,26 @@ func nftMarkConflict(line string, bit uint32) bool {
 		// In a masked write the right side is scanned as its own mark.
 		if i+4 < len(fields) && fields[i+1] == "set" && (fields[i+2] == "ct" || fields[i+2] == "meta") && fields[i+3] == markField {
 			if i == 0 || fields[i-1] != fields[i+2] {
-				return true
+				return math.MaxUint32
 			}
 			if fields[i+4] != "|" && fields[i+4] != "&" && fields[i+4] != "^" {
-				return true
+				return math.MaxUint32
 			}
 			continue
 		}
-		if markExpressionConflict(fields, i, bit) {
-			return true
-		}
+		mask |= markExpressionMask(fields, i)
 	}
-	return false
+	return mask
 }
 
 // Inspect the operator and mask following one mark reference.
-func markExpressionConflict(fields []string, i int, bit uint32) bool {
+func markExpressionMask(fields []string, i int) uint32 {
 	if i+2 >= len(fields) {
-		return true
+		return math.MaxUint32
 	}
 	mask, err := strconv.ParseUint(fields[i+2], 0, 32)
 	if err != nil {
-		return true
+		return math.MaxUint32
 	}
 	write := i > 1 && fields[i-2] == "set"
 	var used uint32
@@ -94,7 +96,7 @@ func markExpressionConflict(fields []string, i int, bit uint32) bool {
 		}
 	case "^":
 		if !write {
-			return true // a comparison observes every input bit
+			return math.MaxUint32 // a comparison observes every input bit
 		}
 		used = uint32(mask)
 	case "&":
@@ -103,12 +105,12 @@ func markExpressionConflict(fields []string, i int, bit uint32) bool {
 			used = ^used
 		}
 	default:
-		return true
+		return math.MaxUint32
 	}
 	if i+3 < len(fields) && (fields[i+3] == "|" || fields[i+3] == "^" || fields[i+3] == "&") {
-		return true
+		return math.MaxUint32
 	}
-	return used&bit != 0
+	return used
 }
 
 func (c Config) wants(i int) bool {
@@ -116,8 +118,13 @@ func (c Config) wants(i int) bool {
 		return true
 	}
 	v6 := i == returnRule6 || i == returnRoute6
-	return slices.ContainsFunc(c.DedicatedTargets, func(t netip.AddrPort) bool { return t.Addr().Is6() == v6 })
+	return hasFamily(c.DedicatedTCP, v6) || hasFamily(c.DedicatedUDP, v6)
 }
+
+func hasFamily(targets []netip.AddrPort, v6 bool) bool {
+	return slices.ContainsFunc(targets, func(t netip.AddrPort) bool { return t.Addr().Is6() == v6 })
+}
+
 func familyArg(v6 bool) string {
 	if v6 {
 		return "-6"
@@ -129,12 +136,14 @@ func (p *ipSourceObjects) ipArgs(i int, verb string) []string {
 	table := strconv.FormatUint(uint64(p.cfg.Table), 10)
 	family := familyArg(i == returnRule6 || i == returnRoute6)
 	if i == returnRule || i == returnRule6 {
-		return []string{family, "rule", verb, priorityField, strconv.FormatUint(uint64(p.cfg.Priority), 10), "fwmark", markArg(p.cfg), "ipproto", tcpProtocol, "lookup", table, "protocol", p.protocol()}
+		// The bit is exclusive across protocols. A live UDP update must
+		// also route its ICMP errors without replacing an active TCP rule.
+		return []string{family, "rule", verb, priorityField, strconv.FormatUint(uint64(p.cfg.Priority), 10), "fwmark", markArg(p.cfg), "lookup", table, "protocol", p.protocol()}
 	}
 	// Include an instance-specific metric in the kernel route and in its
 	// exact delete selector. Replacements with a different metric survive.
 	metric, _ := strconv.ParseUint(p.token[:8], 16, 32)
-	return []string{family, routeKind, verb, "local", "default", "dev", "lo", "table", table, "proto", "static", "metric", strconv.FormatUint(metric|1, 10)}
+	return []string{family, routeKind, verb, localName, "default", "dev", "lo", "table", table, "proto", "static", "metric", strconv.FormatUint(metric|1, 10)}
 }
 
 func (p *ipSourceObjects) protocol() string {
@@ -144,13 +153,30 @@ func (p *ipSourceObjects) protocol() string {
 
 func (p *ipSourceObjects) nftRules(yield func(string)) {
 	bit := p.cfg.MarkBit
-	for _, t := range p.cfg.DedicatedTargets {
+	for _, t := range p.cfg.DedicatedTCP {
 		family := "ip"
 		if t.Addr().Is6() {
 			family = "ip6"
 		}
 		yield(fmt.Sprintf("ct direction original ct state new %s daddr %s tcp dport %d meta mark & %#x == %#x ct mark set ct mark | %#x", family, t.Addr(), t.Port(), bit, bit, bit))
 		yield(fmt.Sprintf("ct direction reply %s saddr %s tcp sport %d ct mark & %#x == %#x meta mark set meta mark | %#x", family, t.Addr(), t.Port(), bit, bit, bit))
+	}
+	for _, port := range udpPorts(nil, p.cfg.DedicatedUDP) {
+		for _, selector := range port.selectors() {
+			yield(fmt.Sprintf("%s fib saddr type local meta mark set meta mark | %#x", selector, bit))
+		}
+	}
+}
+
+// A missed mark or changed policy route must not send a dedicated
+// listener's replies out through an ordinary interface.
+func (p *ipSourceObjects) guards(yield func(string)) {
+	for _, t := range p.cfg.DedicatedTCP {
+		family := "ip"
+		if t.Addr().Is6() {
+			family = "ip6"
+		}
+		yield(fmt.Sprintf(`oifname != "lo" %s saddr %s tcp sport %d drop`, family, t.Addr(), t.Port()))
 	}
 }
 
@@ -161,6 +187,8 @@ func (p *ipSourceObjects) nftScript() string {
 		fmt.Sprintf("add chain inet %s reply { type route hook output priority mangle; policy accept; }", name),
 	}
 	p.nftRules(func(rule string) { lines = append(lines, fmt.Sprintf("add rule inet %s reply %s", name, rule)) })
+	lines = append(lines, fmt.Sprintf("add chain inet %s protect { %s }", name, guardHook))
+	p.guards(func(rule string) { lines = append(lines, fmt.Sprintf("add rule inet %s protect %s", name, rule)) })
 	return strings.Join(lines, "\n") + "\n"
 }
 
@@ -198,7 +226,7 @@ func (p *ipSourceObjects) owns(i int, snapshot string) bool {
 		metric, _ := strconv.ParseUint(p.token[:8], 16, 32)
 		got, e := r.number("metric")
 		return e == nil && got == uint32(metric)|1 && len(r) == 6 &&
-			r.named("type", "local", "2") && r.field("dev") == "lo" &&
+			r.named("type", localName, "2") && r.field("dev") == "lo" &&
 			dstOK && r.named("protocol", "static", "4") &&
 			scopeOK
 	}
@@ -211,24 +239,32 @@ func (p *ipSourceObjects) owns(i int, snapshot string) bool {
 		return false
 	}
 	priority, e := r.number(priorityField)
-	return len(r) == 6 && (r.named("ipproto", tcpProtocol, "6") || r.field("ipproto") == "ipproto-6") && e == nil && priority == p.cfg.Priority && r.field("src") == "all" && r.field("protocol") == p.protocol()
+	return len(r) == 5 && e == nil && priority == p.cfg.Priority && r.field("src") == allSources && r.field("protocol") == p.protocol()
 }
 
-func (p *ipSourceObjects) ownsNFT(snapshot string) bool {
+func nftHandles(snapshot string) bool {
 	for line := range strings.Lines(snapshot) {
 		switch fields := strings.Fields(line); {
 		case len(fields) == 0:
 			continue
-		case fields[0] == "table" || fields[0] == "chain" || fields[0] == "ct":
+		case fields[0] == "table" || fields[0] == "chain" || fields[0] == "ct" || fields[0] == "oifname" || fields[0] == "meta" || fields[0] == "icmp" || fields[0] == "icmpv6":
 			if _, err := nftHandle(line); err != nil {
 				return false
 			}
 		}
 	}
+	return true
+}
+func (p *ipSourceObjects) ownsNFT(snapshot string) bool {
+	if !nftHandles(snapshot) {
+		return false
+	}
 	head := fmt.Sprintf("table inet %s {\ncomment %q\nchain reply {\ntype route hook output priority mangle; policy accept;\n", p.name(), p.token)
 	var want strings.Builder
 	want.WriteString(head)
 	p.nftRules(func(rule string) { want.WriteString(rule + "\n") })
+	want.WriteString("}\nchain protect {\n" + guardHook + "\n")
+	p.guards(func(rule string) { want.WriteString(rule + "\n") })
 	want.WriteString("}\n}\n")
 	return normalizeNFT(snapshot) == normalizeNFT(want.String())
 }
@@ -252,6 +288,10 @@ func normalizeNFT(s string) string {
 			case token == "==":
 				// Equality is implicit in nft's compact rule syntax.
 				continue
+			case previous == "nfproto" && token == ipv4Name, previous == "type" && token == localName:
+				token = "2"
+			case previous == "nfproto" && token == ipv6Name:
+				token = "10"
 			case previous == "direction" && token == "original":
 				token = "0"
 			case previous == "direction" && token == "reply":
@@ -281,7 +321,7 @@ func normalizeNFT(s string) string {
 // An explicit DNAT rule to another socket is harmless. A map, dynamic
 // redirect, address range, or unqualified target needs external isolation
 // we cannot prove in the backend's namespace.
-func (p *ipSourceObjects) dnatConflict(line string) bool {
+func (e endpoint) dnatConflict(line string) bool {
 	args := strings.Fields(strings.ToLower(line))
 	for i, word := range args {
 		switch word {
@@ -300,13 +340,19 @@ func (p *ipSourceObjects) dnatConflict(line string) bool {
 			}
 			ap, err := netip.ParseAddrPort(to)
 			if err == nil {
-				return slices.Contains(p.cfg.DedicatedTargets, ap)
+				if e.protocol == udpProtocol {
+					return ap.Addr().BitLen() == e.target.Addr().BitLen() && ap.Port() == e.target.Port()
+				}
+				return ap == e.target
 			}
 			addr, err := netip.ParseAddr(to)
 			if err != nil {
 				return true
 			}
-			return slices.ContainsFunc(p.cfg.DedicatedTargets, func(ap netip.AddrPort) bool { return ap.Addr() == addr })
+			if e.protocol == udpProtocol {
+				return addr.BitLen() == e.target.Addr().BitLen()
+			}
+			return e.target.Addr() == addr
 		}
 	}
 	return false
@@ -314,28 +360,27 @@ func (p *ipSourceObjects) dnatConflict(line string) bool {
 
 // xtables uses --mark for matches and --set-xmark for masked writes.
 // CONNMARK transfers need both masks: either side defaults to all bits.
-func legacyMarkConflict(line string, bit uint32) bool {
+func legacyMarkMask(line string) uint32 {
 	fields := strings.Fields(strings.ToLower(line))
 	var marks bool
+	var used uint32
 	for i := 0; i < len(fields); i++ {
 		arg := fields[i]
 		switch arg {
 		case markField, "connmark":
 			marks = true
 		case "--restore-mark", "--save-mark":
-			if !disjointTransfer(fields[i+1:], bit) {
-				return true
-			}
+			used |= transferMask(fields[i+1:])
 			marks = false
 		case markOption, "--set-mark", "--set-xmark", "--tproxy-mark", "--and-mark", "--or-mark", "--xor-mark":
 			if i+1 >= len(fields) {
-				return true
+				return math.MaxUint32
 			}
 			i++
 			v, m, qualified := strings.Cut(fields[i], "/")
 			value, err := strconv.ParseUint(v, 0, 32)
 			if err != nil {
-				return true
+				return math.MaxUint32
 			}
 			mask := uint32(value)
 			switch arg {
@@ -344,71 +389,78 @@ func legacyMarkConflict(line string, bit uint32) bool {
 			case "--or-mark", "--xor-mark":
 			default:
 				if !qualified {
-					return true
+					return math.MaxUint32
 				}
 				n, e := strconv.ParseUint(m, 0, 32)
 				if e != nil {
-					return true
+					return math.MaxUint32
 				}
 				mask |= uint32(n)
 			}
-			if mask&bit != 0 {
-				return true
-			}
+			used |= mask
 			marks = false
 		default:
 			if strings.Contains(arg, markField) || arg == "bpf" || arg == "--zone" {
-				return true
+				return math.MaxUint32
 			}
 		}
 	}
-	return marks
+	if marks {
+		return math.MaxUint32
+	}
+	return used
 }
 
-func disjointTransfer(args []string, bit uint32) bool {
+func transferMask(args []string) uint32 {
 	var ct, nf bool
+	var used uint32
 	for i, name := range args {
 		if name != "--ctmask" && name != "--nfmask" {
 			continue
 		}
 		if i+1 == len(args) {
-			return false
+			return math.MaxUint32
 		}
 		mask, err := strconv.ParseUint(args[i+1], 0, 32)
-		if err != nil || uint32(mask)&bit != 0 {
-			return false
+		if err != nil {
+			return math.MaxUint32
 		}
+		used |= uint32(mask)
 		if name == "--ctmask" {
 			ct = true
 		} else {
 			nf = true
 		}
 	}
-	return ct && nf
+	if !ct || !nf {
+		return math.MaxUint32
+	}
+	return used
 }
 
 func (p *ipSourceObjects) readNFT(raw string, now *sourceInspection) {
-	var own strings.Builder
+	if now.used == nil {
+		now.used = newInventory(p.cfg.Reserved)
+	}
+	var own, guard strings.Builder
+	readingGuard := false
 	inside := false
 	var table, chain string
 	for line := range strings.Lines(raw) {
 		if strings.HasPrefix(line, "table ") {
-			f := strings.Fields(line)
-			const tableHeaderFields = 4 // table <family> <name> {
-			inside = len(f) >= tableHeaderFields && f[1] == "inet" && f[2] == p.name()
-			table, chain = "", ""
-			if len(f) >= tableHeaderFields {
-				table = ruleName(f[2])
-			}
+			table, inside = p.tableHeader(line, now.used)
+			readingGuard = strings.HasPrefix(line, "table inet "+guardName+" {")
+			chain = ""
+		}
+		if readingGuard {
+			guard.WriteString(line)
+			readingGuard = !strings.HasPrefix(line, "}")
 		}
 		if inside {
 			own.WriteString(line)
 			if strings.HasPrefix(line, "}") {
 				inside = false
 			}
-			continue
-		}
-		if now.conflict != nil {
 			continue
 		}
 		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "chain "); ok {
@@ -420,14 +472,13 @@ func (p *ipSourceObjects) readNFT(raw string, now *sourceInspection) {
 		if _, number, ok := strings.Cut(line, "# handle "); ok {
 			handle, _ = strconv.ParseUint(strings.TrimSpace(number), 10, 64)
 		}
-		if p.dnatConflict(line) {
-			now.conflict = fmt.Errorf("%w: nft DNAT conflicts with dedicated backend (table %s chain %s handle %d)", ErrConflict, table, chain, handle)
-		}
-		if nftMarkConflict(line, p.cfg.MarkBit) {
-			now.conflict = fmt.Errorf("%w: nft rule overlaps or obscures return mark (table %s chain %s handle %d)", ErrConflict, table, chain, handle)
-		}
+		now.used.firewall(p.cfg, line, fmt.Sprintf("nft table %s chain %s handle %d", table, chain, handle), false)
+	}
+	if p.cfg.Table != 0 && now.conflict == nil {
+		now.conflict = errors.Join(now.used.markError(p.cfg.MarkBit), now.used.targetConflict(p.cfg))
 	}
 	now.objects[returnNFT] = own.String()
+	now.guard = guard.String()
 }
 
 // Only system object identifiers belong in diagnostics returned to callers.
@@ -439,4 +490,25 @@ func ruleName(s string) string {
 		return "?"
 	}
 	return s
+}
+
+func (p *ipSourceObjects) tableHeader(line string, u *inventory) (string, bool) {
+	f := strings.Fields(line)
+	const tableHeaderFields = 4
+	if len(f) < tableHeaderFields {
+		return "?", false
+	}
+	name := ruleName(f[2])
+	if f[1] != "inet" {
+		return name, false
+	}
+	if p.cfg.Table != 0 && name == p.name() {
+		return name, true
+	}
+	if id, ok := strings.CutPrefix(name, "sourcereturn_"); ok {
+		if n, err := strconv.ParseUint(id, 10, 32); err == nil {
+			u.tables[uint32(n)] = "nft table " + name
+		}
+	}
+	return name, false
 }

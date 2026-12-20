@@ -1,4 +1,4 @@
-// Package sourcereturn dials dedicated local TCP backends using an
+// Package sourcereturn dials dedicated local TCP and UDP backends using an
 // authorized client source address as the connection's peer address.
 //
 // Only Linux is supported. On other operating systems Open and Recover
@@ -18,12 +18,16 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/djylb/lifecycle"
 )
 
 const (
+	tcpProtocol    = "tcp"
+	udpProtocol    = "udp"
+	mainPriority   = 32766
 	returnJournal  = "sourcereturn.gob"
 	cleanupTimeout = 30 * time.Second
 )
@@ -39,11 +43,15 @@ var ErrConflict = errors.New("sourcereturn: reservation conflict")
 var ErrDenied = errors.New("sourcereturn: dial denied")
 
 // Config identifies resources exclusively assigned to one Dialer.
-// StateDir is a trusted absolute directory. DedicatedTargets must be local
-// TCP endpoints isolated from ordinary DNAT, including after translation.
+// StateDir is a trusted absolute directory. Isolate dedicated endpoints
+// from ordinary DNAT, including after translation.
 type Config struct {
-	DedicatedTargets []netip.AddrPort
-	StateDir         string
+	// DedicatedTCP lists the local addresses and ports for DialContext.
+	DedicatedTCP []netip.AddrPort
+	// DedicatedUDP reserves each listed port on all local addresses of
+	// its family. Open installs the late-reply guard automatically.
+	DedicatedUDP []netip.AddrPort
+	StateDir     string
 	// AllowSource authorizes a native client source address. Open requires an explicit policy.
 	// It can run concurrently for different dials.
 	AllowSource func(netip.Addr) bool
@@ -52,6 +60,9 @@ type Config struct {
 	InterfaceAddrs func() ([]netip.Addr, error)
 	// CheckInterval controls runtime readback. Zero selects one second.
 	CheckInterval time.Duration
+	// Reserved excludes resources even when explicitly requested.
+	Reserved Reservations
+	// Zero selects each resource automatically.
 	// Table is a private, unoccupied routing table in this namespace:
 	// 1 to 4294967295 excluding the reserved tables 252 to 255.
 	Table uint32
@@ -68,8 +79,13 @@ func (c Config) Validate() error {
 	if c.AllowSource == nil {
 		return fmt.Errorf("%w: a source authorization policy is required", ErrInvalid)
 	}
+	if len(c.DedicatedTCP) == 0 && len(c.DedicatedUDP) == 0 {
+		return fmt.Errorf("%w: dedicated endpoints are required", ErrInvalid)
+	}
 	return c.validateResources()
 }
+
+func reservedTable(id uint32) bool { return id >= 252 && id <= 255 }
 
 func (c Config) validateResources() error {
 	if c.CheckInterval < 0 {
@@ -78,19 +94,23 @@ func (c Config) validateResources() error {
 	if c.StateDir != "" && !filepath.IsAbs(c.StateDir) {
 		return fmt.Errorf("%w: state directory must be absolute", ErrInvalid)
 	}
-	if len(c.DedicatedTargets) == 0 {
-		return fmt.Errorf("%w: dedicated TCP endpoints are required", ErrInvalid)
-	}
-	if c.Table == 0 || c.Table >= 252 && c.Table <= 255 || c.Priority == 0 || c.Priority >= 32766 {
+	if reservedTable(c.Table) || c.Priority >= mainPriority {
 		return fmt.Errorf("%w: a private routing table and priority before main are required", ErrInvalid)
 	}
-	if c.MarkBit == 0 || c.MarkBit&(c.MarkBit-1) != 0 {
+	if c.MarkBit&(c.MarkBit-1) != 0 {
 		return fmt.Errorf("%w: reserve exactly one mark bit", ErrInvalid)
 	}
-	seen := make(map[netip.AddrPort]bool, len(c.DedicatedTargets))
-	for _, a := range c.DedicatedTargets {
+	if err := validateTargets(tcpProtocol, c.DedicatedTCP); err != nil {
+		return err
+	}
+	return validateTargets(udpProtocol, c.DedicatedUDP)
+}
+
+func validateTargets(protocol string, targets []netip.AddrPort) error {
+	seen := make(map[netip.AddrPort]bool, len(targets))
+	for _, a := range targets {
 		if a.Addr().Is4In6() || a.Addr().Zone() != "" || a.Port() == 0 || !a.Addr().IsGlobalUnicast() && !a.Addr().IsLoopback() || seen[a] {
-			return fmt.Errorf("%w: invalid or duplicate dedicated TCP endpoint %s", ErrInvalid, a)
+			return fmt.Errorf("%w: invalid or duplicate dedicated %s endpoint %s", ErrInvalid, protocol, a)
 		}
 		seen[a] = true
 	}
@@ -107,6 +127,9 @@ type sourceHost interface {
 // Dialer owns the host claim, reverse routing and all dial sockets. Its methods
 // are safe for concurrent use. Use Open to obtain a live dialer and keep its pointer.
 type Dialer struct {
+	udpTargets []netip.AddrPort
+	udpMu      sync.RWMutex
+	guarded    atomic.Bool
 	cleanupErr error
 	fault      error
 	host       sourceHost
@@ -124,6 +147,7 @@ type Dialer struct {
 type sourceConn struct {
 	net.Conn
 	owner *Dialer
+	udp   []netip.AddrPort
 }
 
 func (c *sourceConn) Close() error {
@@ -170,9 +194,18 @@ func (s *Dialer) closeHost(ctx context.Context) error {
 	return err
 }
 
+// Abort on revocation while reply routing is still in place. A
+// graceful FIN would let a half-open backend continue sending.
+func abort(c net.Conn) {
+	if tcp, ok := c.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0)
+	}
+	_ = c.Close()
+}
+
 func (s *Dialer) stopLocked() {
 	for c := range s.live {
-		_ = c.Conn.Close()
+		abort(c.Conn)
 		delete(s.live, c)
 	}
 }
@@ -180,35 +213,15 @@ func (s *Dialer) stopLocked() {
 // DialContext binds only the authorized client source address. The kernel chooses
 // the source port; the target endpoint isolates this path from DNAT.
 func (s *Dialer) DialContext(ctx context.Context, source netip.Addr, target netip.AddrPort) (net.Conn, error) {
-	s.mu.Lock()
-	if s.fault != nil || s.closed || s.host == nil {
-		err := errors.Join(net.ErrClosed, s.fault)
-		s.mu.Unlock()
+	if err := s.begin(); err != nil {
 		return nil, err
 	}
-	s.pending.Add(1)
-	s.mu.Unlock()
 	defer s.pending.Done()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !source.IsGlobalUnicast() || source.Zone() != "" || source.Is4In6() || source.BitLen() != target.Addr().BitLen() || source == target.Addr() || !slices.Contains(s.cfg.DedicatedTargets, target) || !s.cfg.AllowSource(source) {
-		return nil, fmt.Errorf("%w: expected an authorized source and dedicated backend of the same address family", ErrDenied)
-	}
-	addrs, err := s.cfg.InterfaceAddrs()
-	if err != nil {
-		return nil, fmt.Errorf("cannot verify source against local interfaces: %w", err)
-	}
-	localTarget := false
-	for _, a := range addrs {
-		local := a.Unmap().WithZone("")
-		if !local.IsValid() || local == source {
-			return nil, fmt.Errorf("%w: cannot establish that the source address is nonlocal", ErrDenied)
-		}
-		localTarget = localTarget || local == target.Addr()
-	}
-	if !localTarget {
-		return nil, fmt.Errorf("%w: dedicated target is no longer assigned locally", ErrDenied)
+	if _, err := s.cfg.admit(source, s.cfg.DedicatedTCP, []netip.AddrPort{target}); err != nil {
+		return nil, err
 	}
 	// Either caller cancellation or shutdown interrupts a pending dial.
 	dctx, cancel := context.WithCancel(ctx)
@@ -218,15 +231,65 @@ func (s *Dialer) DialContext(ctx context.Context, source netip.Addr, target neti
 	if err != nil {
 		return nil, err
 	}
+	tracked, err := s.track(c, nil)
+	if err != nil {
+		return nil, err
+	}
+	return tracked, nil
+}
+
+func (s *Dialer) begin() error {
+	s.mu.Lock()
+	if s.fault != nil || s.closed || s.host == nil {
+		err := errors.Join(net.ErrClosed, s.fault)
+		s.mu.Unlock()
+		return err
+	}
+	s.pending.Add(1)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Dialer) track(c net.Conn, udp []netip.AddrPort) (*sourceConn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fault != nil || s.closed || s.host == nil {
-		_ = c.Close()
+		abort(c)
 		return nil, errors.Join(net.ErrClosed, s.fault)
 	}
-	tracked := &sourceConn{Conn: c, owner: s}
+	tracked := &sourceConn{Conn: c, owner: s, udp: udp}
 	s.live[tracked] = struct{}{}
 	return tracked, nil
+}
+
+func (c Config) admit(source netip.Addr, allowed, targets []netip.AddrPort) ([]netip.Addr, error) {
+	if len(targets) == 0 || !source.IsGlobalUnicast() || source.Zone() != "" || source.Is4In6() || !c.AllowSource(source) {
+		return nil, ErrDenied
+	}
+	for _, target := range targets {
+		if source.BitLen() != target.Addr().BitLen() || source == target.Addr() || !slices.Contains(allowed, target) {
+			return nil, ErrDenied
+		}
+	}
+	addrs, err := c.InterfaceAddrs()
+	if err != nil {
+		return nil, fmt.Errorf("cannot verify source against local interfaces: %w", err)
+	}
+	for _, a := range addrs {
+		if !a.IsValid() || a.Unmap().WithZone("") == source {
+			return nil, fmt.Errorf("%w: cannot establish that the source address is nonlocal", ErrDenied)
+		}
+	}
+	for _, target := range targets {
+		if !assigned(addrs, target.Addr()) {
+			return nil, &CheckError{Reason: ErrNotLocal, Object: target.String(), Err: ErrDenied}
+		}
+	}
+	return addrs, nil
+}
+
+func assigned(addrs []netip.Addr, addr netip.Addr) bool {
+	return slices.ContainsFunc(addrs, func(a netip.Addr) bool { return a.Unmap().WithZone("") == addr })
 }
 
 // Close fences new flows and closes active sockets before removing host
@@ -257,10 +320,9 @@ func (s *Dialer) Close() error {
 // the service.
 func Open(ctx context.Context, cfg Config) (*Dialer, error) { return open(ctx, cfg) }
 
-// Recover releases host state left by a crashed Dialer whose journal is in
-// stateDir. Call it at startup, before Open, in the original network
-// namespace; also call it when the feature has been disabled so stale state
-// is removed. It is idempotent: a missing journal in an absolute directory
-// returns nil on Linux. A relative stateDir matches ErrInvalid. On other
-// operating systems it returns an error matching errors.ErrUnsupported.
+// Recover releases interrupted routing and marking state in the original
+// network namespace. It preserves the UDP guard. Use RemoveUDPGuard to
+// retire it as well. A missing journal in an absolute directory succeeds
+// on Linux. A relative path matches ErrInvalid. Other operating systems
+// return an error matching errors.ErrUnsupported.
 func Recover(ctx context.Context, stateDir string) error { return recoverState(ctx, stateDir) }

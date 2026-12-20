@@ -15,9 +15,9 @@ import (
 // Select by the original dedicated endpoint and owned mark, then clear
 // just our bit, qualified by the observed connection ID and its full tuple.
 func (h *linuxSourceHost) clearMarks(ctx context.Context, target netip.AddrPort, verified bool) error {
-	family := "ipv4"
+	family := ipv4Name
 	if target.Addr().Is6() {
-		family = "ipv6"
+		family = ipv6Name
 	}
 	args := []string{"-f", family, "-p", tcpProtocol, "--orig-dst", target.Addr().String(), "--dport", strconv.Itoa(int(target.Port()))}
 	list := append([]string{"-L", "-o", "id", "--zone", "0", markOption, markArg(h.state.Config)}, args...)
@@ -89,22 +89,40 @@ func conntrackSelector(line string, target netip.AddrPort) ([]string, error) {
 
 // A marked flow is expected only after admission, in the default zone,
 // with TCP and the original destination of a dedicated listener.
-func (h *linuxSourceHost) checkMarks(ctx context.Context, active bool) error {
-	for _, family := range []string{"ipv4", "ipv6"} {
-		out, err := returnCommand(ctx, "", "conntrack", "-L", "-f", family, markOption, markArg(h.state.Config))
+func (u *inventory) tracked(ctx context.Context, c Config, active bool) error {
+	for _, family := range []string{ipv4Name, ipv6Name} {
+		args := []string{"-L", "-f", family}
+		if active {
+			args = append(args, markOption, markArg(c))
+		}
+		out, err := returnCommand(ctx, "", "conntrack", args...)
 		if err != nil {
 			return err
 		}
 		for line := range strings.Lines(out) {
-			if strings.TrimSpace(line) == "" {
+			if strings.TrimSpace(line) == "" || active && c.ownsFlow(line) {
 				continue
 			}
-			if !active || !h.state.Config.ownsFlow(line) {
-				return fmt.Errorf("%w: conntrack mark in use outside the reservation (%s)", ErrConflict, family)
+			mark, ok := flowMark(line)
+			if !ok {
+				return conflict(ErrMarkInUse, "unreadable conntrack mark ("+family+")")
+			}
+			if mark != 0 {
+				u.useMask(mark, fmt.Sprintf("conntrack %s mark %#x", family, mark))
 			}
 		}
 	}
 	return nil
+}
+
+func flowMark(line string) (uint32, bool) {
+	for field := range strings.FieldsSeq(line) {
+		if raw, ok := strings.CutPrefix(field, "mark="); ok {
+			value, err := strconv.ParseUint(raw, 0, 32)
+			return uint32(value), err == nil
+		}
+	}
+	return 0, false
 }
 
 func (c Config) ownsFlow(line string) bool {
@@ -129,5 +147,5 @@ func (c Config) ownsFlow(line string) bool {
 		return false
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
-	return err == nil && slices.Contains(c.DedicatedTargets, netip.AddrPortFrom(addr, uint16(n)))
+	return err == nil && slices.Contains(c.DedicatedTCP, netip.AddrPortFrom(addr, uint16(n)))
 }

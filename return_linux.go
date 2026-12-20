@@ -4,8 +4,6 @@ package sourcereturn
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -25,11 +23,14 @@ import (
 	"github.com/djylb/lifecycle"
 )
 
+const claimName = "@sourcereturn"
+
 const commandTimeout = 4 * time.Second
 
 type linuxSourceHost struct {
 	mu sync.Mutex
 	returnObjects
+	routing    Resources // immutable while TCP dials run concurrently with UDP updates
 	files      journalFiles
 	dir        string
 	interfaces func() ([]netip.Addr, error)
@@ -39,14 +40,14 @@ type linuxSourceHost struct {
 // An abstract socket claim is released on crash and scoped to this netns.
 func sourceClaim(ctx context.Context, files statefile.OSFS) (func(), error) {
 	var lc net.ListenConfig
-	l, err := lc.Listen(ctx, "unix", "@sourcereturn")
+	l, err := lc.Listen(ctx, "unix", claimName)
 	if err != nil {
-		return nil, fmt.Errorf("%w: cannot claim the reservation in this network namespace: %w", ErrConflict, err)
+		return nil, &CheckError{Reason: ErrOwnerConflict, Object: "network namespace", Err: errors.Join(ErrConflict, err)}
 	}
 	lock, err := files.Lock("sourcereturn.lock")
 	if err != nil {
 		_ = l.Close()
-		return nil, fmt.Errorf("state directory claim: %w", err)
+		return nil, diagnostic("state directory claim", err)
 	}
 	return func() { _ = lock.Close(); _ = l.Close() }, nil
 }
@@ -68,13 +69,16 @@ func open(ctx context.Context, cfg Config) (*Dialer, error) {
 	if cfg.InterfaceAddrs == nil {
 		cfg.InterfaceAddrs = SystemInterfaceAddrs
 	}
-	cfg.DedicatedTargets = slices.Clone(cfg.DedicatedTargets)
+	cfg.DedicatedTCP = slices.Clone(cfg.DedicatedTCP)
+	cfg.DedicatedUDP = slices.Clone(cfg.DedicatedUDP)
 	h, err := openSourceHost(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	s := &Dialer{host: h, cfg: cfg, live: make(map[*sourceConn]struct{}), done: make(chan struct{}),
+	s := &Dialer{host: h, cfg: h.state.Config, live: make(map[*sourceConn]struct{}), done: make(chan struct{}),
 		scope: lifecycle.New(context.WithoutCancel(ctx), lifecycle.CancelOnError())}
+	s.udpTargets = s.cfg.DedicatedUDP
+	s.guarded.Store(h.state.Guard.Token != "")
 	if err = s.scope.Go("sourcereturn monitor", s.watch); err != nil {
 		s.scope.Close(err)
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
@@ -124,7 +128,7 @@ func (s *Dialer) withdraw(ctx context.Context, cause error) {
 	s.finish()
 }
 
-func openSourceHost(ctx context.Context, c Config) (sourceHost, error) {
+func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 	c.StateDir = filepath.Clean(c.StateDir)
 	files := statefile.OSFS{Root: c.StateDir}
 	release, err := sourceClaim(ctx, files)
@@ -140,21 +144,23 @@ func openSourceHost(ctx context.Context, c Config) (sourceHost, error) {
 	}()
 	ns, err := h.recover(ctx)
 	if err != nil {
+		return nil, &CheckError{Reason: ErrCleanupRequired, Object: "journal", Err: err}
+	}
+	report := evaluate(ctx, c, h.state, nil)
+	if err = report.result(); err != nil {
 		return nil, err
 	}
-	var nonce [16]byte
-	if _, err = rand.Read(nonce[:]); err != nil {
-		return nil, err
-	}
-	h.setState(sourceJournal{Config: c, Token: hex.EncodeToString(nonce[:]), Namespace: ns})
-	if err = h.preflight(ctx); err != nil {
-		return nil, err
-	}
+	c.Table, c.Priority, c.MarkBit = report.Resources.Table, report.Resources.Priority, report.Resources.MarkBit
+	c.Reserved = Reservations{}
+	h.setState(sourceJournal{Config: c, Token: newToken(), Namespace: ns, Guard: h.state.Guard})
 	if _, err = h.install(ctx); err == nil {
+		_, err = h.ensureGuard(ctx)
+	}
+	if err == nil {
 		err = ctx.Err()
 	}
 	if err == nil {
-		h.state.Active = true
+		h.state.Active = len(c.DedicatedTCP) > 0
 		err = h.save(h.state)
 	}
 	if err != nil {
@@ -162,12 +168,19 @@ func openSourceHost(ctx context.Context, c Config) (sourceHost, error) {
 		defer cancel()
 		return nil, errors.Join(err, h.cleanup(cctx))
 	}
+	h.routing = c.resources()
 	keep = true
 	return h, nil
 }
 
 // recoverState is the platform implementation of Recover.
 func recoverState(ctx context.Context, stateDir string) error {
+	return recoverDir(ctx, stateDir, false)
+}
+func removeUDPGuard(ctx context.Context, stateDir string) error {
+	return recoverDir(ctx, stateDir, true)
+}
+func recoverDir(ctx context.Context, stateDir string, remove bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -188,6 +201,13 @@ func recoverState(ctx context.Context, stateDir string) error {
 	defer release()
 	h := &linuxSourceHost{files: files, dir: stateDir, release: release}
 	_, err = h.recover(ctx)
+	if err != nil {
+		return err
+	}
+	if remove {
+		return h.removeGuard(ctx)
+	}
+	_, err = h.ensureGuard(ctx)
 	return err
 }
 
@@ -202,34 +222,42 @@ func (h *linuxSourceHost) check(ctx context.Context) (bool, error) {
 	if h.release == nil {
 		return false, net.ErrClosed
 	}
-	if err := h.validateHost(); err != nil {
+	if h.state.Next != nil {
+		return false, ErrCleanupRequired
+	}
+	fixed, err := h.ensureGuard(ctx)
+	if err != nil {
 		return false, err
 	}
-	if err := h.checkLegacy(ctx); err != nil {
+	if err = h.checkExternal(ctx, true); err != nil {
 		return false, err
 	}
-	if err := h.checkMarks(ctx, true); err != nil {
-		return false, err
-	}
-	return h.install(ctx)
+	repaired, err := h.install(ctx)
+	return repaired || fixed, err
 }
 
 func (h *linuxSourceHost) cleanup(ctx context.Context) error {
 	// Leave foreign connections and all other mark bits alone. With a
 	// dedicated backend, the mark AND the original endpoint denote these flows.
+	if _, err := h.resolveNFT(ctx); err != nil {
+		return err
+	}
+	if h.state.Token == "" {
+		return nil
+	}
 	err := h.releaseObjects(ctx)
 	if err != nil {
 		return err
 	}
-	return h.removeJournal()
+	return h.finishJournal()
 }
 
 func (h *linuxSourceHost) releaseObjects(ctx context.Context) error {
 	return h.returnObjects.release(ctx, func(verified bool) error {
 		// Legacy xtables can use the bit independently of our private
 		// identities. A conflict permits only a read for natural expiry.
-		conflicts := errors.Join(h.checkLegacy(ctx), h.checkMarks(ctx, true))
-		for _, ap := range h.state.Config.DedicatedTargets {
+		conflicts := h.checkExternal(ctx, false)
+		for _, ap := range h.state.Config.DedicatedTCP {
 			if err := h.clearMarks(ctx, ap, verified && conflicts == nil); err != nil {
 				return errors.Join(err, conflicts)
 			}
@@ -245,6 +273,10 @@ func (h *linuxSourceHost) close(ctx context.Context) error {
 		return nil
 	}
 	if err := h.cleanup(ctx); err != nil {
+		return err
+	}
+	// A firewall reload may have removed the guard since the last tick.
+	if _, err := h.ensureGuard(ctx); err != nil {
 		return err
 	}
 	h.release()
@@ -263,30 +295,12 @@ func returnCommand(ctx context.Context, stdin, name string, args ...string) (str
 		if ctxErr := cctx.Err(); ctxErr != nil {
 			return "", fmt.Errorf("%s: %w", name, ctxErr)
 		}
-		return "", fmt.Errorf("%s: %w", name, err)
+		return "", diagnostic(name, err)
 	}
 	return string(b), nil
 }
 
-func (h *linuxSourceHost) preflight(ctx context.Context) error {
-	c := h.state.Config
-	if err := h.validateHost(); err != nil {
-		return err
-	}
-	if err := h.checkLegacy(ctx); err != nil {
-		return err
-	}
-	for _, kind := range []int{returnRoute, returnRoute6} {
-		if c.wants(kind) {
-			if err := probeSocket(kind == returnRoute6, c.MarkBit); err != nil {
-				return err
-			}
-		}
-	}
-	return h.checkMarks(ctx, false)
-}
-
-func (h *linuxSourceHost) checkLegacy(ctx context.Context) error {
+func (u *inventory) legacy(ctx context.Context, c Config) error {
 	// Legacy xtables rules are invisible to nft. Inspect each loaded
 	// legacy family; a host missing its reader fails preflight.
 	for _, p := range []struct{ file, tool string }{{"/proc/net/ip_tables_names", "iptables-legacy-save"}, {"/proc/net/ip6_tables_names", "ip6tables-legacy-save"}} {
@@ -314,53 +328,36 @@ func (h *linuxSourceHost) checkLegacy(ctx context.Context) error {
 				word, _, _ := strings.Cut(v, " ")
 				chain = ruleName(word)
 			}
-			if (&ipSourceObjects{cfg: h.state.Config}).dnatConflict(line) {
-				return fmt.Errorf("%w: legacy DNAT conflicts with dedicated backend (%s table %s chain %s)", ErrConflict, p.tool, table, chain)
-			}
-			if legacyMarkConflict(line, h.state.Config.MarkBit) {
-				return fmt.Errorf("%w: legacy rule overlaps or obscures return mark (%s table %s chain %s)", ErrConflict, p.tool, table, chain)
-			}
+			u.firewall(c, line, fmt.Sprintf("%s table %s chain %s", p.tool, table, chain), true)
 		}
 	}
 	return nil
 }
 
-func (h *linuxSourceHost) validateHost() error {
-	c := h.state.Config
-	addrs, err := h.interfaces()
-	if err != nil {
-		return err
-	}
-	for _, t := range c.DedicatedTargets {
-		if !slices.ContainsFunc(addrs, func(a netip.Addr) bool { return a.Unmap() == t.Addr() }) {
-			return fmt.Errorf("%w: dedicated backend %s is not assigned in this network namespace", ErrConflict, t)
-		}
-	}
-
+func checkRPF() error {
 	// The injected visitor is reached normally through an external
 	// interface but arrives at the backend over loopback. Strict RPF
 	// on lo cannot validate that asymmetric ingress.
-	if c.wants(returnRoute) {
-		var rpf int
-		for _, name := range []string{"all", "lo"} {
-			v, e := os.ReadFile("/proc/sys/net/ipv4/conf/" + name + "/rp_filter") //nolint:gosec // Only the all and lo sysctls are inspected.
-			if e != nil {
-				return e
-			}
-			n, e := strconv.Atoi(strings.TrimSpace(string(v)))
-			if e != nil || n < 0 || n > 2 {
-				return fmt.Errorf("%w: cannot verify loopback reverse path filtering", ErrInvalid)
-			}
-			rpf = max(rpf, n)
+
+	var rpf int
+	for _, name := range []string{"all", "lo"} {
+		v, e := os.ReadFile("/proc/sys/net/ipv4/conf/" + name + "/rp_filter") //nolint:gosec // Only the all and lo sysctls are inspected.
+		if e != nil {
+			return e
 		}
-		if rpf == 1 {
-			return fmt.Errorf("%w: strict loopback rp_filter conflicts with transparent TCP; backend requires a verified asymmetric return path", ErrConflict)
+		n, e := strconv.Atoi(strings.TrimSpace(string(v)))
+		if e != nil || n < 0 || n > 2 {
+			return fmt.Errorf("%w: cannot verify loopback reverse path filtering", ErrInvalid)
 		}
+		rpf = max(rpf, n)
 	}
-	return checkTableNames(c.Table)
+	if rpf == 1 {
+		return conflict(ErrStrictRPF, "max(all,lo).rp_filter = 1")
+	}
+	return nil
 }
 
-func checkTableNames(table uint32) error {
+func (u *inventory) tableNames() error {
 	paths := []string{"/etc/iproute2/rt_tables", "/usr/lib/iproute2/rt_tables"}
 	for _, d := range []string{"/etc/iproute2/rt_tables.d", "/usr/lib/iproute2/rt_tables.d"} {
 		entries, err := os.ReadDir(d)
@@ -394,9 +391,7 @@ func checkTableNames(table uint32) error {
 			if e != nil {
 				return fmt.Errorf("cannot verify reserved routing table number in %s: %w", p, e)
 			}
-			if uint32(n) == table {
-				return fmt.Errorf("%w: routing table %d is already reserved in %s", ErrConflict, n, p)
-			}
+			u.tables[uint32(n)] = p
 		}
 	}
 	return nil

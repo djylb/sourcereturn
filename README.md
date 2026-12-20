@@ -1,18 +1,20 @@
 # sourcereturn
 
-Dial a dedicated local TCP backend with the authorized client's IPv4 or IPv6 address as its peer. The kernel selects the source port. One dialer can serve both families. Each connection uses its client's native address family.
+Give a dedicated local TCP or UDP backend the authorized client's IPv4 or IPv6 address without adding a protocol header. Linux chooses the TCP source port. UDP preserves the client port. Both transports and both families can share one dialer, routing table, priority and mark bit. Each flow requires native client and backend addresses of the same family.
 
-## Use
+## Start a TCP service
 
-The caller authenticates the client, authorizes the connection, and supplies an address policy. Reserve a local TCP endpoint exclusively for this traffic. Ordinary traffic, including traffic translated by a gateway, must use a different backend endpoint.
+Authenticate the client and authorize access to the specific backend before dialing. Reserve a local address and port exclusively for these connections. Keep ordinary traffic, including connections translated by a gateway, on other endpoints. For containers, the dialer and the listener must share the same network namespace. A shared bridge or a published port is insufficient.
 
 ```go
 func serve(ctx context.Context, stateDir string, backend netip.AddrPort,
-    client netip.Addr, allow func(netip.Addr) bool,
+    client netip.Addr, allow func(netip.Addr) bool, otherMarks uint32,
     exchange func(net.Conn) error) (err error) {
     cfg := sourcereturn.Config{
-        StateDir: stateDir, DedicatedTargets: []netip.AddrPort{backend},
-        Table: 10001, Priority: 200, MarkBit: 4, AllowSource: allow,
+        StateDir: stateDir,
+        DedicatedTCP: []netip.AddrPort{backend},
+        AllowSource: allow,
+        Reserved: sourcereturn.Reservations{MarkMask: otherMarks},
     }
     d, err := sourcereturn.Open(ctx, cfg)
     if err != nil {
@@ -28,24 +30,102 @@ func serve(ctx context.Context, stateDir string, backend netip.AddrPort,
 }
 ```
 
-Normally open one dialer for the lifetime of the service and share it across connections. Keep the dialer if cleanup fails so that shutdown can retry.
+Normally open one dialer for the lifetime of the service and share it across connections. Keep the dialer if cleanup fails so you can retry shutdown. Never share a backend connection between clients.
 
-## API
+## Serve UDP
 
-- `Config.Validate() error` checks the static configuration without calling either callback or inspecting the host. You may leave `StateDir` empty until `Open`, which requires a trusted absolute directory. Supply an explicit `AllowSource` policy, dedicated targets, one reserved mark bit, a private routing table (1 to 2^32-1, excluding 252 to 255) and a priority before the main table (1 to 32765). An empty configuration denies operation. `InterfaceAddrs` optionally supplies complete local address enumeration. The callback and `AllowSource` must be concurrency-safe and return promptly.
-- `Open(ctx, cfg Config) (*Dialer, error)` claims the network namespace and state directory, recovers previous work, checks conflicts, installs private routing and firewall objects, and verifies readback. The context bounds startup. The caller owns the resulting dialer until close.
-- `(*Dialer).DialContext(ctx, source, target) (net.Conn, error)` verifies authorization, current interface addresses, the dedicated target, and both reply routes. Enumeration errors fail the dial. Close each returned connection when finished.
-- `(*Dialer).Done() <-chan struct{}` is closed once the dialer stops and its cleanup attempt finishes. `(*Dialer).Err() error` returns nil while available, then the conflict cause (joined with any cleanup failure) or `net.ErrClosed` after Close. The monitor checks ownership every second by default. Set `CheckInterval` to change the interval. Missing owned objects are restored and logged. A conflict stops admissions and terminates existing sockets.
-- `(*Dialer).Close() error` stops pending and active connections and removes verified owned objects and connection marks. An incomplete cleanup retains a journal. Correct the reported conflict or let ambiguous marks expire, then retry.
-- `Recover(ctx, stateDir) error` cleans a crashed owner in the original namespace. Call it at startup before `Open`, and also when the feature has been disabled. It is idempotent: a missing journal succeeds on Linux.
-- `SystemInterfaceAddrs() ([]netip.Addr, error)` is the default for `Config.InterfaceAddrs` and enumerates assigned addresses, with an error for an incomplete result.
+Use `Config.DedicatedUDP` for concrete local addresses and ports. You can leave `DedicatedTCP` empty for UDP alone. A fixed listener, a wildcard listener and a dual-stack listener all work. List a concrete endpoint for each family you intend to use. **Reserve the entire UDP port across all addresses of that family in the namespace.** Replies from any of those addresses may reach the flow. Keep unrelated services, port forwarding and outbound clients off those ports, including during ephemeral port allocation. Use a separate namespace if this conflicts with other traffic.
 
-Use `errors.Is` with `ErrDenied` for admission policy, `ErrConflict` for ownership conflicts, `ErrInvalid` for invalid configuration or unreadable host and journal state and `net.ErrClosed` for a closed dialer. Open and recovery on other operating systems return `errors.ErrUnsupported`.
+### Keep late replies local
+
+A datagram server can keep sending after a flow closes. When you enable UDP, the dialer installs and monitors its own nftables table, `inet sourcereturn_udp_guard`. It drops traffic leaving over non-loopback interfaces from local addresses on the dedicated UDP source ports, along with related ICMP errors. Forwarded traffic from other machines passes through. Firewall managers can read `report.Resources.UDPGuardTable` from `Preview` and preserve that table during reloads. External deletion leaves a gap until the next successful repair.
+
+Call `d.SetUDP(ctx, targets)` with the complete new list to change endpoints while running. A single nft transaction replaces the active marking rules and the guard. Flows using a removed endpoint close. Other flows continue. Pass `nil` to revoke every UDP flow. Keep previously enabled ports dedicated, as the guard retains them for late replies.
+
+The guard survives revocation, `Close` and process crashes. The next start verifies and adopts the journaled table. A foreign table with the same name returns `ErrOwnerConflict`. After a reboot the guard is absent until the next start.
+
+When disabling the feature or uninstalling, stop the dialer and call `sourcereturn.RemoveUDPGuard(ctx, stateDir)` in the same namespace once the backends have stopped sending. This call also recovers interrupted routing cleanup.
+
+### Drive a flow
+
+Authenticate the visitor, including the observed source port, before creating state. Apply per-client and total limits before dialing. Supply only the endpoints authorized for this flow.
+
+```go
+flow, err := d.DialUDP(ctx, visitor, primary, secondary)
+if err != nil {
+    return err
+}
+defer flow.Close()
+if err := flow.SetDeadline(deadline); err != nil {
+    return err
+}
+if _, err := flow.Write(request); err != nil {
+    return err
+}
+n, from, err := flow.ReadFrom(buffer)
+```
+
+- `UDPFlow` implements `net.Conn` and `net.PacketConn`. `Write` uses the first target and `WriteTo` accepts a `*net.UDPAddr` from the supplied list. `ReadFrom` reports the actual reply address. A server may send first on an existing flow. Only loopback deliveries from an address local at flow creation and a listed backend port are accepted. Reopen after address changes.
+- Each visitor address and port gets one unconnected transparent socket. A duplicate or occupied binding returns `ErrPortInUse`. No port substitution occurs. Different visitor addresses can reuse the same port. Immediate reuse of identical visitor and backend endpoints can deliver a late reply to the new flow.
+- The caller owns deadlines, idle expiry, admission limits and traffic budgets. Close each flow. Revocation closes affected flows. There is no per-flow worker, application packet queue or reassembly buffer. Budget one file descriptor, kernel socket buffers and the authorized endpoint and local address snapshots per flow. Kernel queues can drop packets under load.
+- Replies use the dedicated source port in the local output hook. A wildcard backend may choose a different local address. No connection mark or live conntrack entry is needed for UDP. Normal kernel conntrack entries expire independently. No UDP session can be recovered after a crash.
+- One write sends one datagram. Zero-length datagrams are valid. Linux handles fragmentation and reassembly. Small receive buffers discard the tail and return `io.ErrShortBuffer`. Oversize sends or path MTU restrictions can return `EMSGSIZE`. Linux may report asynchronous ICMP errors such as `ECONNREFUSED` on a subsequent operation. These can be rate limited and cannot always be attributed to a particular write. ICMP matching covers the standard IP headers produced by these sockets.
+
+## Choose resources
+
+Leave any of `Config.Table`, `Priority` and `MarkBit` zero to choose it automatically. Read the actual allocation from `d.Resources()`. The journal remembers the last choice across restarts. Each automatic field is reused while available. Explicit values are checked and never silently changed.
+
+| Field | Accepted explicit values | Selection checks |
+| --- | --- | --- |
+| Table | 1 through 4294967295 except 252 through 255 | No routes, references from policy rules, routing table aliases or matching private nftables table |
+| Priority | 1 through 32765 | Free after the local rule and before main or an earlier rule that could intercept the reply |
+| MarkBit | One power of two, including the high bit | Disjoint from packet and connection mark usage in policy rules, nftables, loaded legacy firewall tables and tracked flows |
+
+The checks cover both families even for a single-family service. Set `Reserved.Tables`, `Reserved.Priorities` and `Reserved.MarkMask` for other owners, including programs that set socket marks dynamically. Pass the union of all bits they read or write. For example, bit number two has value `4`. A full-width mark copy or an unreadable mask can rule out every bit. Isolate the service in its own namespace if you cannot establish exclusive use.
+
+## Preview and diagnose
+
+`cfg.Validate()` checks static configuration without invoking callbacks. Supply an explicit `AllowSource` policy and at least one dedicated target. You can omit the directory until opening. The default `InterfaceAddrs` is `sourcereturn.SystemInterfaceAddrs`. A custom enumerator must return every assigned address or an error. Both callbacks must be concurrency-safe and return promptly.
+
+```go
+report, err := sourcereturn.Preview(ctx, cfg, clients...)
+if err != nil {
+    var check *sourcereturn.CheckError
+    if errors.As(err, &check) {
+        log.Print(check.Reason, " ", check.Object)
+    }
+}
+```
+
+Preview reads the current state without claiming the namespace, creating files, installing objects, recovering a journal or connecting to the backend. It returns a report even when checks fail. Inspect `report.Shared` for common blockers and `report.Families` for each IP version and its `Targets`. Each target includes its protocol, address, sampled source and error. Check all three levels for a given endpoint. Pass representative authorized client addresses to test ordinary TCP and UDP reply routes. A zero source means the family had no sample. In that case only the presence of a unicast route can be checked. A visitor port is tested at bind time. Check `report.Cleanup` before acting on `report.Resources`. The allocation is advisory. Only `Open` takes both locks, recovers an interrupted owner, rechecks availability, installs objects and verifies ownership.
+
+Use `errors.Is` with these codes on the returned error or an individual result. Use `errors.As` for the object behind a failure.
+
+| Code | What to check |
+| --- | --- |
+| ErrToolMissing, ErrPermissionDenied | Tool installation, trusted search path and process capabilities |
+| ErrStrictRPF | Strict IPv4 reverse path filtering on loopback |
+| ErrNotLocal, ErrTargetConflict | Listener assignment in this namespace and overlapping destination NAT |
+| ErrPortInUse | Exact UDP visitor binding |
+| ErrNoRoute | Ordinary unicast return path or the installed marked route |
+| ErrTableInUse, ErrPriorityInUse, ErrMarkInUse | Reported reservation, rule, table or connection mark |
+| ErrOwnerConflict, ErrCleanupRequired | Live owner, foreign table or recorded state requiring recovery |
+| ErrCheckFailed | Underlying system or inspection error |
+
+Invalid configuration matches `ErrInvalid`, ownership conflicts match `ErrConflict`, denied dials match `ErrDenied` and closed dialers match `net.ErrClosed`. Preview, opening and recovery on unsupported systems match `errors.ErrUnsupported`.
+
+## Operation and cleanup
+
+- `DialContext` and `DialUDP` check authorization and current interface addresses on each call. They use netlink to verify both reply routes from the listener address to this client. The ordinary route must be unicast. The marked route must deliver locally on loopback through the allocated table. Close each connection when finished.
+- The monitor verifies ownership every second by default. Set `CheckInterval` to change the interval. It restores missing owned objects. A conflict stops new dials and aborts active connections. The private postrouting chain drops TCP traffic from dedicated endpoints leaving through a non-loopback interface while installed. External firewall replacement can remove this protection before the next check.
+- Wait on `d.Done()` for shutdown and the cleanup attempt. `d.Err()` reports the stop cause and any cleanup error. `d.CleanupErr()` isolates the cleanup result. `d.Close()` stops pending and live connections, then removes verified routing and marking objects and clears only the owned mark bit. Resolve conflicts or let ambiguous marks expire and retry `Close`.
+- `InspectCleanup(stateDir)` reads the journal without taking a lock. `Pending` includes both a live owner and interrupted work. `Objects` lists recorded or pending objects and `Marks` indicates possible tracked flows. After successful cleanup the journal retains preferred numbers and any UDP guard. The retained guard appears in `Resources.UDPGuardTable` and does not imply pending cleanup. The lock file stays in place.
+- Call `Recover(ctx, stateDir)` in the original namespace for standalone recovery. It preserves the UDP guard. Opening already includes recovery. A missing journal succeeds on Linux. Use the same trusted, private absolute directory on persistent storage with durable atomic rename and advisory locking.
 
 ## Linux requirements
 
-Start the process inside the network namespace that contains its dedicated listeners and keep all its threads there throughout the reservation. The host must permit transparent TCP sockets, packet marks, policy routing, conntrack and an nftables output route hook. Install the `ip`, `nft` and `conntrack` commands and the legacy firewall readers for any loaded legacy tables. Use a trusted executable search path. The unmarked route from the backend address to the client must reach the external network. A host that rejects routes sourced from IPv4 loopback needs a dedicated listener on another local address. For IPv4, loopback reverse path filtering must allow asymmetric traffic. The state directory must support durable atomic rename and advisory locking and must be accessible only to trusted administrators. Successful cleanup removes the journal and releases the namespace and directory claims. The lock file stays in place so future users lock the same inode.
+Keep all process threads in the listener's network namespace. Install full `ip`, `nft`, `conntrack` and the readers for any loaded legacy firewall tables. The process and its tools need permission to manage policy routing and netfilter in that namespace. The kernel must support transparent sockets, socket marks, connection tracking, nftables output route and postrouting filter hooks. Allow asymmetric loopback traffic for IPv4. If the host rejects ordinary routes sourced from loopback, choose another dedicated local address. The library leaves global sysctls unchanged.
 
 ## Tests
 
-Run `go test -race ./...` for the portable suite. On a capable Linux host, set `SOURCERETURN_NETNS=1` to include the privileged integration test. It creates fresh backend and client network namespaces and exercises ordinary DNAT and transparent TCP simultaneously, followed by shutdown and process-crash recovery.
+Run `go test -race ./...` for the portable suite. Set `SOURCERETURN_NETNS=1` on a capable Linux test system to include isolated network tests. They create fresh backend, client and forwarding test namespaces and cover dual-stack TCP and UDP, ordinary DNAT, resource conflicts and reuse, fragmentation, ICMP, firewall reloads, revocation and crash recovery. The tests also need `unshare`, `nsenter`, `nstat` and enough descriptors for 2,048 concurrent flows. Add `SOURCERETURN_BENCH=1` and run `go test -v -count=1 -run ^TestNetworkNamespace$` with both variables set to compare plain and transparent UDP backend round trips. The test counts payload bytes in both directions and excludes flow setup.

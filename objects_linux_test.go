@@ -128,15 +128,15 @@ func TestDialerConcurrentReplacement(t *testing.T) {
 }
 
 func TestReservation(t *testing.T) {
-	cfg := Config{AllowSource: func(netip.Addr) bool { return false }, StateDir: t.TempDir(), Table: 12345, Priority: 200, MarkBit: 8, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}
+	cfg := Config{AllowSource: func(netip.Addr) bool { return false }, StateDir: t.TempDir(), Table: 12345, Priority: 200, MarkBit: 8, DedicatedTCP: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []func(*Config){
 		func(c *Config) { c.Table = 254 }, func(c *Config) { c.Priority = 32766 },
-		func(c *Config) { c.MarkBit = 3 }, func(c *Config) { c.DedicatedTargets = nil },
+		func(c *Config) { c.MarkBit = 3 }, func(c *Config) { c.DedicatedTCP = nil },
 		func(c *Config) {
-			c.DedicatedTargets = []netip.AddrPort{netip.MustParseAddrPort("[::ffff:127.0.0.1]:80")}
+			c.DedicatedTCP = []netip.AddrPort{netip.MustParseAddrPort("[::ffff:127.0.0.1]:80")}
 		},
 	} {
 		c := cfg
@@ -148,8 +148,8 @@ func TestReservation(t *testing.T) {
 }
 
 func TestDialerOwnershipAndMasks(t *testing.T) {
-	p := ipSourceObjects{cfg: Config{Table: 10001, Priority: 200, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}, token: "00000007000000000000000000000000"}
-	rule := `-4{"src":"all","priority":200,"fwmark":"0x4","fwmask":"0x4","table":"10001","protocol":"128","ipproto":"tcp"}`
+	p := ipSourceObjects{cfg: Config{Table: 10001, Priority: 200, MarkBit: 4, DedicatedTCP: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}, token: "00000007000000000000000000000000"}
+	rule := `-4{"src":"all","priority":200,"fwmark":"0x4","fwmask":"0x4","table":"10001","protocol":"128"}`
 	route := `-4{"type":"local","dst":"default","dev":"lo","table":"10001","metric":7,"scope":"254","protocol":"4","flags":[]}`
 	table := `table inet sourcereturn_10001 { # handle 2
 	comment "00000007000000000000000000000000"
@@ -157,7 +157,11 @@ func TestDialerOwnershipAndMasks(t *testing.T) {
 	type route hook output priority -150; policy accept;
 	ct direction original ct state new ip daddr 192.0.2.1 tcp dport 80 meta mark & 0x00000004 == 0x00000004 ct mark set ct mark | 0x00000004 # handle 2
 	ct direction reply ip saddr 192.0.2.1 tcp sport 80 ct mark & 0x00000004 == 0x00000004 meta mark set meta mark | 0x00000004 # handle 3
-	}
+ }
+ chain protect { # handle 4
+ type filter hook postrouting priority 0; policy accept;
+ oifname != "lo" ip saddr 192.0.2.1 tcp sport 80 drop # handle 5
+ }
 }
 `
 	for i, s := range map[int]string{returnRoute: route, returnRule: rule, returnNFT: table} {
@@ -168,7 +172,7 @@ func TestDialerOwnershipAndMasks(t *testing.T) {
 			t.Fatalf("adopted extra objects %d", i)
 		}
 	}
-	for _, change := range []string{"# handle 1", "# handle 2", "# handle 3"} {
+	for _, change := range []string{"# handle 1", "# handle 2", "# handle 3", "# handle 4", "# handle 5"} {
 		if p.owns(returnNFT, strings.ReplaceAll(table, change, "")) {
 			t.Fatalf("adopted snapshot missing %s", change)
 		}
@@ -179,19 +183,19 @@ func TestDialerOwnershipAndMasks(t *testing.T) {
 		t.Fatal("numeric nft ownership changed original/reply semantics")
 	}
 	numericRoute := strings.ReplaceAll(strings.ReplaceAll(route, `"type":"local"`, `"type":"2"`), `"dst":"default"`, `"dst":"0.0.0.0/0"`)
-	if !p.owns(returnRoute, numericRoute) || !p.owns(returnRule, strings.Replace(rule, `"ipproto":"tcp"`, `"ipproto":"6"`, 1)) {
+	if !p.owns(returnRoute, numericRoute) {
 		t.Fatal("ip -N numeric ownership")
 	}
 	if p.owns(returnNFT, strings.Replace(table, "tcp sport 80", "tcp sport 81", 1)) {
 		t.Error("adopted changed nft rule")
 	}
 	for _, s := range []string{"ct mark set meta mark | 0x2", "ct mark set ct mark | 0x4", "meta mark & 0x4 == 4", "meta mark set 0x0", "meta mark set ct mark", "ct mark set ct mark & 0xfffffffb", "meta mark | 0x2 == 6", "ct mark ^ 0x2 == 6"} {
-		if !nftMarkConflict(s, 4) {
+		if nftMarkMask(s)&4 == 0 {
 			t.Errorf("missed overlapping mark in %q", s)
 		}
 	}
 	for _, s := range []string{"ct mark set ct mark | 0x2", "ct mark set ct mark & 0xfffffffd", "meta mark & 0x2 == 2"} {
-		if nftMarkConflict(s, 4) {
+		if nftMarkMask(s)&4 != 0 {
 			t.Errorf("disjoint mark rejected in %q", s)
 		}
 	}
@@ -201,7 +205,7 @@ func TestDialerClosesPendingAndActiveDials(t *testing.T) {
 	target := netip.MustParseAddrPort("8.31.0.2:80")
 	source := netip.MustParseAddr("8.31.0.1")
 	h := &socketHost{started: make(chan struct{})}
-	s := Dialer{host: h, done: make(chan struct{}), cfg: Config{AllowSource: func(a netip.Addr) bool { return a == source }, DedicatedTargets: []netip.AddrPort{target}}, scope: lifecycle.New(t.Context(), lifecycle.CancelOnError()), live: make(map[*sourceConn]struct{})}
+	s := Dialer{host: h, done: make(chan struct{}), cfg: Config{AllowSource: func(a netip.Addr) bool { return a == source }, DedicatedTCP: []netip.AddrPort{target}}, scope: lifecycle.New(t.Context(), lifecycle.CancelOnError()), live: make(map[*sourceConn]struct{})}
 	local := []netip.Addr{target.Addr(), netip.MustParseAddr("8.31.0.3")}
 	readErr := io.ErrUnexpectedEOF
 	s.cfg.InterfaceAddrs = func() ([]netip.Addr, error) { return local, readErr }
@@ -270,16 +274,16 @@ func TestDialerWithdrawsOnConflict(t *testing.T) {
 
 func TestDialerLegacyReservations(t *testing.T) {
 	for _, line := range []string{"-m mark --mark 0x2/0x2", "-j MARK --set-xmark 0x2/0x2", "-j CONNMARK --restore-mark --nfmask 0x2 --ctmask 0x2", "-j MARK --and-mark 0xfffffffd"} {
-		if legacyMarkConflict(line, 4) {
+		if legacyMarkMask(line)&4 != 0 {
 			t.Errorf("disjoint rule %q", line)
 		}
 	}
 	for _, line := range []string{"-j MARK --set-xmark 4/2", "-m mark --mark 0/4", "-j CONNMARK --restore-mark --nfmask 2", "-j MARK --and-mark 0xfffffffb", "-j MARK --set-mark 1"} {
-		if !legacyMarkConflict(line, 4) {
+		if legacyMarkMask(line)&4 == 0 {
 			t.Errorf("missed rule %q", line)
 		}
 	}
-	p := ipSourceObjects{cfg: Config{DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:80")}}}
+	p := endpoint{tcpProtocol, netip.MustParseAddrPort("192.0.2.2:80")}
 	for _, line := range []string{"dnat to 192.0.2.2:80", "DNAT --to-destination 192.0.2.2", "dnat to ip daddr map @endpoints", "redirect to :80"} {
 		if !p.dnatConflict(line) {
 			t.Errorf("missed DNAT conflict %q", line)
@@ -293,10 +297,10 @@ func TestDialerLegacyReservations(t *testing.T) {
 }
 
 func TestDialerInstallsOnlyPrivateObjects(t *testing.T) {
-	p := ipSourceObjects{cfg: Config{Table: 10001, Priority: 200, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:80")}}, token: "00000007000000000000000000000000"}
+	p := ipSourceObjects{cfg: Config{Table: 10001, Priority: 200, MarkBit: 4, DedicatedTCP: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:80")}}, token: "00000007000000000000000000000000"}
 	for _, verb := range []string{"add", "del"} {
 		wantRoute := []string{"-4", routeKind, verb, "local", "default", "dev", "lo", "table", "10001", "proto", "static", "metric", "7"}
-		wantRule := []string{"-4", "rule", verb, priorityField, "200", "fwmark", "0x4/0x4", "ipproto", "tcp", "lookup", "10001", "protocol", "128"}
+		wantRule := []string{"-4", "rule", verb, priorityField, "200", "fwmark", "0x4/0x4", "lookup", "10001", "protocol", "128"}
 		if !slices.Equal(p.ipArgs(returnRoute, verb), wantRoute) || !slices.Equal(p.ipArgs(returnRule, verb), wantRule) {
 			t.Fatal("routing reservation", verb)
 		}
@@ -369,7 +373,7 @@ func TestDialerUndoBesideNewDNAT(t *testing.T) {
 }
 
 func TestDialerReadsPrivateTableDespiteForeignConflict(t *testing.T) {
-	p := ipSourceObjects{cfg: Config{Table: 123, MarkBit: 4, DedicatedTargets: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}}
+	p := ipSourceObjects{cfg: Config{Table: 123, MarkBit: 4, DedicatedTCP: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:80")}}}
 	own := "table inet sourcereturn_123 { # handle 1\n}\n"
 	for _, rule := range []string{"dnat to 192.0.2.1:80", "meta mark set 4"} {
 		external := "table inet external { # handle 2\n chain main { # handle 1\n " + rule + " # handle 3\n }\n}\n"

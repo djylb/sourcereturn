@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 )
@@ -29,7 +28,7 @@ func ipRecords(ctx context.Context, family string, args ...string) ([]ipRecord, 
 // Snapshot each private identity in both families, including unexpected
 // extra rules/routes. Such a snapshot cannot match the recorded owner.
 func (p *ipSourceObjects) inspect(ctx context.Context) (sourceInspection, error) {
-	var now sourceInspection
+	now := sourceInspection{used: newInventory(p.cfg.Reserved)}
 	for _, fam := range []string{"-4", "-6"} {
 		for i, kind := range []string{routeKind, "rule"} {
 			args := []string{kind, "show"}
@@ -51,8 +50,18 @@ func (p *ipSourceObjects) inspect(ctx context.Context) (sourceInspection, error)
 			}
 		}
 	}
-	err := p.inspectNFT(ctx, &now)
-	return now, err
+	if err := p.inspectNFT(ctx, &now); err != nil {
+		return now, err
+	}
+	if p.cfg.Table != 0 && now.conflict == nil {
+		_, now.conflict = now.used.choose(p.cfg, Resources{})
+		for i, kind := range []int{returnRoute, returnRoute6} {
+			if p.cfg.wants(kind) && now.conflict == nil {
+				now.conflict = now.used.familyError(i)
+			}
+		}
+	}
+	return now, nil
 }
 
 func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row ipRecord) error {
@@ -65,7 +74,7 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 	var err error
 	if row["table"] != nil {
 		switch row.field("table") {
-		case "local":
+		case localName:
 			tb = 255
 		case "main":
 			tb = 254
@@ -84,7 +93,7 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 			return fmt.Errorf("%w: unreadable routing priority", ErrInvalid)
 		}
 	}
-	if tb == p.cfg.Table || i == returnRule && prio == p.cfg.Priority {
+	if p.cfg.Table != 0 && (tb == p.cfg.Table || i == returnRule && prio == p.cfg.Priority) {
 		b, e := json.Marshal(row)
 		if e != nil {
 			return e
@@ -96,22 +105,21 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 		now.objects[index] += fam + string(b) + "\n"
 		return nil
 	}
-	if now.conflict == nil && i == returnRule && row["fwmark"] != nil {
-		now.conflict = p.markConflict(row, prio)
+	family := 0
+	if fam == "-6" {
+		family = 1
 	}
-	return nil
-}
-func (p *ipSourceObjects) markConflict(row ipRecord, prio uint32) error {
-	mask := uint32(math.MaxUint32)
-	if row["fwmask"] != nil {
-		var err error
-		mask, err = row.number("fwmask")
-		if err != nil {
-			return fmt.Errorf("%w: unrecognized policy mark mask at priority %d", ErrConflict, prio)
+	if i == returnRule {
+		if e := now.used.rule(row, fam, prio, tb, p.cfg.wants(family*returnRoute6)); e != nil {
+			now.conflict = e
 		}
-	}
-	if mask&p.cfg.MarkBit != 0 {
-		return fmt.Errorf("%w: policy rule priority %d already uses mask %#x", ErrConflict, prio, mask)
+	} else {
+		if tb != 0 {
+			now.used.tables[tb] = fmt.Sprintf("%s route in table %d", fam, tb)
+		}
+		if row.field("type") == "" || row.named("type", "unicast", "1") {
+			now.used.unicast[family] = true
+		}
 	}
 	return nil
 }
