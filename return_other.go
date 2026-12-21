@@ -55,9 +55,9 @@ func inspectCleanup(stateDir string) (CleanupStatus, error) {
 	return CleanupStatus{Pending: true}, errors.Join(errors.ErrUnsupported, err)
 }
 
-func (*Dialer) openUDP(context.Context, netip.AddrPort, []netip.AddrPort, []netip.Addr) (UDPFlow, error) {
+func (*Dialer) openUDP(_ context.Context, _ netip.AddrPort, _ []netip.AddrPort, _ []netip.Addr) (UDPFlow, error) {
 	return nil, errors.ErrUnsupported
 }
 
-func (*Dialer) setUDP(context.Context, []netip.AddrPort) error { return errors.ErrUnsupported }
-func removeUDPGuard(context.Context, string) error             { return errors.ErrUnsupported }
+func (*Dialer) setUDP(_ context.Context, _ []netip.AddrPort) error { return errors.ErrUnsupported }
+func removeUDPGuard(_ context.Context, _ string) error             { return errors.ErrUnsupported }
