@@ -61,56 +61,30 @@ func withoutRuleComments(line string, legacy bool) string {
 	if legacy {
 		keyword = "--comment"
 	}
-	space := func(c byte) bool {
-		return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'
-	}
-	quotedEnd := func(start int) int {
-		for i := start + 1; i < len(line); i++ {
-			switch line[i] {
-			case '\\':
-				i++
-			case '"':
-				return i + 1
-			}
-		}
-		return -1
-	}
 	var out strings.Builder
 	last := 0
 	for i := 0; i < len(line); {
-		if space(line[i]) {
+		if ruleSpace(line[i]) {
 			i++
 			continue
 		}
 		if line[i] == '"' {
-			i = quotedEnd(i)
+			i = quotedRuleTokenEnd(line, i)
 			if i < 0 {
 				return line
 			}
 			continue
 		}
 		start := i
-		for i < len(line) && !space(line[i]) {
+		for i < len(line) && !ruleSpace(line[i]) {
 			i++
 		}
 		if line[start:i] != keyword {
 			continue
 		}
-		for i < len(line) && space(line[i]) {
-			i++
-		}
-		if i == len(line) {
+		i = ruleCommentValueEnd(line, i)
+		if i < 0 {
 			return line
-		}
-		if line[i] == '"' {
-			i = quotedEnd(i)
-			if i < 0 {
-				return line
-			}
-		} else {
-			for i < len(line) && !space(line[i]) {
-				i++
-			}
 		}
 		out.WriteString(line[last:start])
 		last = i
@@ -120,6 +94,38 @@ func withoutRuleComments(line string, legacy bool) string {
 	}
 	out.WriteString(line[last:])
 	return out.String()
+}
+
+func ruleSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'
+}
+
+func quotedRuleTokenEnd(line string, start int) int {
+	for i := start + 1; i < len(line); i++ {
+		switch line[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1
+		}
+	}
+	return -1
+}
+
+func ruleCommentValueEnd(line string, i int) int {
+	for i < len(line) && ruleSpace(line[i]) {
+		i++
+	}
+	if i == len(line) {
+		return -1
+	}
+	if line[i] == '"' {
+		return quotedRuleTokenEnd(line, i)
+	}
+	for i < len(line) && !ruleSpace(line[i]) {
+		i++
+	}
+	return i
 }
 
 // Recognize explicit reads and set/clear operations with disjoint masks.
