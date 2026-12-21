@@ -49,6 +49,79 @@ func (r ipRecord) number(k string) (uint32, error) {
 	return uint32(n), err
 }
 
+// Comments are metadata, not mark expressions or destination translations.
+// Keep every real token (including tokens after an iptables comment) and
+// remove only a complete quoted or single-word comment value. Incomplete output stays
+// unchanged so the existing conservative checks still reject it.
+func withoutRuleComments(line string, legacy bool) string {
+	if !strings.Contains(line, "comment") {
+		return line
+	}
+	keyword := "comment"
+	if legacy {
+		keyword = "--comment"
+	}
+	space := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'
+	}
+	quotedEnd := func(start int) int {
+		for i := start + 1; i < len(line); i++ {
+			switch line[i] {
+			case '\\':
+				i++
+			case '"':
+				return i + 1
+			}
+		}
+		return -1
+	}
+	var out strings.Builder
+	last := 0
+	for i := 0; i < len(line); {
+		if space(line[i]) {
+			i++
+			continue
+		}
+		if line[i] == '"' {
+			i = quotedEnd(i)
+			if i < 0 {
+				return line
+			}
+			continue
+		}
+		start := i
+		for i < len(line) && !space(line[i]) {
+			i++
+		}
+		if line[start:i] != keyword {
+			continue
+		}
+		for i < len(line) && space(line[i]) {
+			i++
+		}
+		if i == len(line) {
+			return line
+		}
+		if line[i] == '"' {
+			i = quotedEnd(i)
+			if i < 0 {
+				return line
+			}
+		} else {
+			for i < len(line) && !space(line[i]) {
+				i++
+			}
+		}
+		out.WriteString(line[last:start])
+		last = i
+	}
+	if last == 0 {
+		return line
+	}
+	out.WriteString(line[last:])
+	return out.String()
+}
+
 // Recognize explicit reads and set/clear operations with disjoint masks.
 // Other operations, including a whole-mark copy, cannot be proven safe.
 func nftMarkMask(line string) uint32 {

@@ -45,6 +45,7 @@ func (u *inventory) useMask(mask uint32, who string) {
 }
 
 func (u *inventory) firewall(c Config, line, who string, legacy bool) {
+	line = withoutRuleComments(line, legacy)
 	if strings.Contains(strings.ToLower(line), "dnat") || strings.Contains(strings.ToLower(line), "redirect") {
 		for _, group := range c.groups() {
 			for _, ap := range group.targets {
