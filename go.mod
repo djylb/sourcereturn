@@ -3,7 +3,7 @@ module github.com/djylb/sourcereturn
 go 1.27
 
 require (
-	github.com/djylb/cfgfile v0.0.0-20261221041837-816f2f237e0a
+	github.com/djylb/cfgfile v0.0.0-20261221153047-66a802f2e9e0
 	github.com/djylb/lifecycle v0.0.0-20261221041745-b9e57f9aa0ab
 )
 
