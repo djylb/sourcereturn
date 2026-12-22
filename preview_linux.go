@@ -117,7 +117,7 @@ func (u *inventory) external(ctx context.Context, c Config, active bool) error {
 	return u.tracked(ctx, c, active)
 }
 
-func (h *linuxSourceHost) checkConfig(ctx context.Context, c Config, live bool, u *inventory) error {
+func (h *linuxSourceHost) checkConfig(ctx context.Context, c Config, active *Targets, u *inventory) error {
 	startup := u != nil
 	if u == nil {
 		u = newInventory(c.Reserved)
@@ -128,7 +128,9 @@ func (h *linuxSourceHost) checkConfig(ctx context.Context, c Config, live bool, 
 	if _, err := u.choose(c, Resources{}); err != nil {
 		return err
 	}
-	if !live || c.lanOnly() && !startup {
+	// Resource ownership spans the retained plan. Address and device
+	// readiness belong only to the current or proposed admission list.
+	if active == nil || !startup && len(active.DedicatedTCP)+len(active.DedicatedUDP) == 0 {
 		return u.targetConflict(c)
 	}
 	addrs, err := h.interfaces()
@@ -136,7 +138,7 @@ func (h *linuxSourceHost) checkConfig(ctx context.Context, c Config, live bool, 
 		return err
 	}
 	r := Report{Resources: c.resources()}
-	r.checkEndpoints(ctx, c, u, addrs, nil, startup)
+	r.checkEndpoints(ctx, active.config(), u, addrs, nil, startup)
 	return r.result()
 }
 

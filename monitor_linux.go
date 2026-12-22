@@ -4,13 +4,16 @@ package sourcereturn
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"time"
 
 	"github.com/mdlayher/netlink"
+	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,46 +25,100 @@ const (
 	tableWord     = "table"
 )
 
-// A single queued edge wakes the reader. The periodic readback also
-// covers lost notifications, legacy tables and routing changes.
-func (s *Dialer) notifications() <-chan struct{} {
-	if s.cfg.Firewall != "" {
-		return nil
+type eventSocket interface {
+	Receive() ([]netlink.Message, error)
+	Close() error
+}
+
+// Filter member churn before it fills the socket receive queue. BPF
+// loads network byte order, while nlmsg_type is a native-endian field.
+func eventFilter() []bpf.Instruction {
+	const typeOffset, typeWidth = 4, 2
+	code := []bpf.Instruction{bpf.LoadAbsolute{Off: typeOffset, Size: typeWidth}}
+	for _, op := range []uint16{unix.NFT_MSG_NEWSETELEM, unix.NFT_MSG_DELSETELEM, unix.NFT_MSG_NEWGEN} {
+		id := binary.NativeEndian.AppendUint16(nil, unix.NFNL_SUBSYS_NFTABLES<<8|op)
+		code = append(code, bpf.JumpIf{Cond: bpf.JumpEqual, Val: uint32(binary.BigEndian.Uint16(id)), SkipFalse: 1}, bpf.RetConstant{Val: 0})
 	}
+	return append(code, bpf.RetConstant{Val: math.MaxUint32})
+}
+
+func openEvents() eventSocket {
 	c, err := netlink.Dial(unix.NETLINK_NETFILTER, &netlink.Config{Groups: 1 << (unix.NFNLGRP_NFTABLES - 1)})
 	if err != nil {
 		return nil
 	}
-	ch := make(chan struct{}, 1)
-	err = s.scope.Go("firewall events", func(ctx context.Context) error {
-		stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-		defer func() {
-			if stop() {
-				_ = c.Close()
+	if filter, e := bpf.Assemble(eventFilter()); e == nil {
+		// Restricted hosts can still filter notifications in userspace.
+		if e = c.SetBPF(filter); e != nil {
+			slog.Debug("firewall event filter unavailable", "error", e)
+		}
+	}
+	return c
+}
+
+func requestCheck(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func receiveEvents(ctx context.Context, c eventSocket, ch chan<- struct{}) {
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer func() {
+		if stop() {
+			_ = c.Close()
+		}
+	}()
+	for ctx.Err() == nil {
+		msgs, err := c.Receive()
+		if err != nil {
+			requestCheck(ch)
+			if errors.Is(err, unix.ENOBUFS) {
+				continue
 			}
-		}()
-		for ctx.Err() == nil {
-			msgs, e := c.Receive()
-			if e != nil {
-				return nil
-			}
-			for _, m := range msgs {
-				switch uint16(m.Header.Type) & 0xff {
-				case unix.NFT_MSG_DELTABLE, unix.NFT_MSG_DELCHAIN, unix.NFT_MSG_DELRULE, unix.NFT_MSG_DELSET:
-					select {
-					case ch <- struct{}{}:
-					default:
-					}
-				}
+			return
+		}
+		for _, m := range msgs {
+			switch uint16(m.Header.Type) & 0xff {
+			case unix.NFT_MSG_DELTABLE, unix.NFT_MSG_DELCHAIN, unix.NFT_MSG_DELRULE, unix.NFT_MSG_DELSET:
+				requestCheck(ch)
 			}
 		}
-		return nil
+	}
+}
+
+// Subscribe before Open returns. Recheck after any gap in coverage.
+func (s *Dialer) notifications() chan struct{} {
+	ch := make(chan struct{}, 1)
+	if s.cfg.Firewall != "" {
+		return ch
+	}
+	c := openEvents()
+	err := s.scope.Go("firewall events", func(ctx context.Context) error {
+		return listenEvents(ctx, c, ch, openEvents)
 	})
-	if err != nil {
+	if err != nil && c != nil {
 		_ = c.Close()
-		return nil
 	}
 	return ch
+}
+
+func listenEvents(ctx context.Context, c eventSocket, ch chan<- struct{}, open func() eventSocket) error {
+	for {
+		if c != nil {
+			receiveEvents(ctx, c, ch)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(mergeInterval):
+			c = open()
+			if c != nil {
+				requestCheck(ch)
+			}
+		}
+	}
 }
 
 type repairSchedule struct {
@@ -151,17 +208,61 @@ func (s *Dialer) watch(ctx context.Context, notices <-chan struct{}) error {
 func (s *Dialer) observe(ctx context.Context, repair bool) (bool, error) {
 	s.inspection.Lock()
 	defer s.inspection.Unlock()
-	var restored bool
-	var err error
-	if h, ok := s.host.(*linuxSourceHost); ok {
-		restored, err = h.inspectLive(ctx, repair, time.Now())
-	} else {
-		restored, err = s.host.check(ctx)
-	}
 	s.mu.Lock()
-	s.paused = err
+	active, generation := s.cfg.targets(), s.generation
 	s.mu.Unlock()
+	restored, err := s.host.inspectLive(ctx, repair, time.Now(), active)
+	s.mu.Lock()
+	if generation != s.generation && errors.Is(err, ErrNotLocal) {
+		// The failed address check may describe a revoked endpoint.
+		err = errors.Join(ErrTemporary, err)
+	}
+	s.mu.Unlock()
+	s.setPause(&s.paused, err)
 	return restored, err
+}
+
+// A successful inspection cannot clear a failed renewal, or vice versa.
+func (s *Dialer) setPause(slot *error, err error) {
+	s.mu.Lock()
+	*slot = err
+	paused := s.pauseLocked()
+	now := time.Now()
+	switch {
+	case paused == nil:
+		s.pauseSince = time.Time{}
+	case s.pauseSince.IsZero():
+		s.pauseSince = now
+	case now.Sub(s.pauseSince) >= refreshInterval:
+		s.pauseSince = now
+		s.mu.Unlock()
+		slog.Warn("admission still paused", "error", paused)
+		return
+	}
+	s.mu.Unlock()
+}
+
+func (s *Dialer) renewLeases(ctx context.Context, notices chan<- struct{}, renew func(context.Context, time.Time) error) error {
+	timer := time.NewTimer(refreshInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case now := <-timer.C:
+			err := renew(ctx, now)
+			if ctx.Err() != nil {
+				return nil
+			}
+			s.setPause(&s.renewalErr, err)
+			if err != nil {
+				requestCheck(notices)
+				timer.Reset(maxMerge)
+			} else {
+				timer.Reset(refreshInterval)
+			}
+		}
+	}
 }
 
 // A process ID is unavailable from the readback. Name the affected
@@ -189,8 +290,8 @@ func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, 
 	}
 	flushed := flushedTable(j.Owned[returnNFT], current.objects[returnNFT])
 	missing := current.partial || flushed
-	for i, obj := range j.objects() {
-		if obj != "" && current.objects[i] == "" {
+	for i := range current.objects {
+		if j.wants(i) && current.objects[i] == "" {
 			missing = true
 			if i != returnNFT {
 				name = objectName(i)
@@ -205,7 +306,7 @@ func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, 
 		if j.Guard.Token != "" && current.guard != j.Guard.Snapshot {
 			return false, guardConflict()
 		}
-		return h.installObserved(ctx, current)
+		return false, h.verifyObserved(current.objects)
 	}
 	if !write {
 		return false, errMissing
@@ -213,21 +314,27 @@ func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, 
 	if err := h.allowRepair(now, name); err != nil {
 		return false, err
 	}
+	wrote := false
+	defer func() {
+		if wrote {
+			h.recordRepair(now)
+		}
+	}()
 	if flushed {
 		if err := h.driver.remove(ctx, returnNFT, current.objects[returnNFT]); err != nil {
 			return false, mutationError(err)
 		}
+		wrote = true
 		current.objects[returnNFT] = ""
 	}
 	fixed, err := h.ensureGuard(ctx)
+	wrote = wrote || fixed
 	if err != nil {
 		return false, mutationError(err)
 	}
 	repaired, err := h.installObserved(ctx, current)
-	if err == nil && (fixed || repaired) {
-		h.recordRepair(now)
-	}
-	return fixed || repaired, err
+	wrote = wrote || repaired
+	return wrote && err == nil, err
 }
 
 // Flush removes the rules but retains the table, owner comment, sets,

@@ -126,39 +126,39 @@ func (j *sourceJournal) batch(now sourceInspection, next *udpChange) (string, er
 	return script, nil
 }
 
-func (h *linuxSourceHost) updateNFT(ctx context.Context, now sourceInspection, next *udpChange) error {
+func (h *linuxSourceHost) updateNFT(ctx context.Context, now sourceInspection, next *udpChange) (bool, error) {
 	script, err := h.state.batch(now, next)
 	if err != nil {
-		return err
-	}
-	if next.Live && len(h.keys) > 0 {
-		var elements strings.Builder
-		if err = h.plan().writeElements(ctx, h.keys, &elements); err != nil {
-			return err
-		}
-		script += elements.String()
+		return false, err
 	}
 	j := h.state
 	j.Next = next
 	if err = h.save(j); err != nil {
-		return err
+		return false, err
 	}
 	h.state.Next = next
-	_, applyErr := returnCommand(ctx, script, "nft", "-f", "-")
+	var applyErr error
+	if next.Live {
+		var batch strings.Builder
+		batch.WriteString(script)
+		applyErr = h.plan().applyTable(ctx, &batch)
+	} else {
+		_, applyErr = returnCommand(ctx, script, "nft", "-f", "-")
+	}
 	// Cancellation may race a kernel commit. Resolve before admitting flows.
 	verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
 	defer cancel()
 	committed, err := h.resolveNFT(verify)
 	if err != nil {
-		return errors.Join(applyErr, err)
+		return applyErr == nil, errors.Join(applyErr, err)
 	}
 	if committed {
-		return nil
+		return true, nil
 	}
 	if applyErr != nil {
-		return applyErr
+		return false, applyErr
 	}
-	return guardConflict()
+	return true, errMissing
 }
 
 func (h *linuxSourceHost) resolveNFT(ctx context.Context) (bool, error) {
@@ -215,7 +215,7 @@ func (h *linuxSourceHost) ensureGuard(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	next := udpChange{Guard: udpGuard{Ports: ports, Token: newToken()}}
-	return true, h.updateNFT(ctx, now, &next)
+	return h.updateNFT(ctx, now, &next)
 }
 
 func (h *linuxSourceHost) removeGuard(ctx context.Context) error {
@@ -229,5 +229,6 @@ func (h *linuxSourceHost) removeGuard(ctx context.Context) error {
 		}
 		return nil
 	}
-	return h.updateNFT(ctx, now, &udpChange{})
+	_, err := h.updateNFT(ctx, now, &udpChange{})
+	return err
 }

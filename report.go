@@ -47,6 +47,7 @@ const (
 	ErrReloadLimit      ReasonError = "firewall_reload_limit"
 	ErrOwnerConflict    ReasonError = "owner_conflict"
 	ErrCleanupRequired  ReasonError = "cleanup_required"
+	ErrTemporary        ReasonError = "temporarily_unavailable"
 	ErrCheckFailed      ReasonError = "check_failed"
 )
 

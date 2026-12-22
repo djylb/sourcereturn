@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const (
@@ -33,10 +32,17 @@ const (
 
 type ipSourceObjects struct {
 	previous *ipSourceObjects
+	wrote    *bool
 	indices  map[string]int
-	keys     map[lanKey]time.Time
+	members  *lanMembers
 	cfg      Config
 	token    string
+}
+
+func (p *ipSourceObjects) acknowledge() {
+	if p.wrote != nil {
+		*p.wrote = true
+	}
 }
 
 func (p *ipSourceObjects) name() string {

@@ -39,8 +39,8 @@ func (p *ipSourceObjects) elements(ctx context.Context, keys flowKeys) error {
 	}
 	now := time.Now()
 	groups := make(map[endpoint][]timedKey)
-	for k, end := range keys {
-		if ttl := keyTTL(end, now); ttl > 0 {
+	for k, lease := range keys {
+		if ttl := keyTTL(lease.end, now); ttl > 0 {
 			groups[k.endpoint] = append(groups[k.endpoint], timedKey{k, ttl})
 		}
 	}
@@ -73,7 +73,7 @@ func (p *ipSourceObjects) elements(ctx context.Context, keys flowKeys) error {
 	for len(messages) > 0 {
 		n := min(elementChunk, len(messages))
 		if err = sendBatch(c, messages[:n], n); err != nil {
-			return err
+			return setWriteError(err)
 		}
 		messages = messages[n:]
 	}
@@ -163,15 +163,4 @@ func sendBatch(c *netlink.Conn, messages []netlink.Message, acks int) error {
 		acks -= len(replies)
 	}
 	return nil
-}
-
-func (h *linuxSourceHost) retireBatch(ctx context.Context, batch flowKeys) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for k, end := range batch {
-		if h.keys[k] != end {
-			delete(batch, k)
-		}
-	}
-	return h.plan().elements(ctx, batch)
 }

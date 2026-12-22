@@ -290,6 +290,9 @@ func (p *ipSourceObjects) xtFamily(ctx context.Context, v6 bool, op string, u *i
 	if script.Len() != 0 {
 		script.WriteString("COMMIT\n")
 		err = xtRestore(ctx, tool, script.String())
+		if err == nil {
+			p.acknowledge()
+		}
 	}
 	return state, errors.Join(disputed, err)
 }
@@ -314,8 +317,11 @@ func (p *ipSourceObjects) xtAction(ctx context.Context, op string, now *sourceIn
 
 		p.endpoints(func(lanEndpoint) { want++ })
 	}
-	if op == xtAdd && len(p.keys) > 0 {
-		if err := p.elements(ctx, p.keys); err != nil {
+	if op == xtAdd && p.members != nil {
+		p.members.mu.Lock()
+		err := p.elements(ctx, p.members.keys)
+		p.members.mu.Unlock()
+		if err != nil {
 			return err
 		}
 	}

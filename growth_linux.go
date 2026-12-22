@@ -99,8 +99,8 @@ func (h *linuxSourceHost) grow(ctx context.Context, t Targets) error {
 	j.Config = next
 	temp := ipSourceObjects{cfg: next, token: j.Token, indices: old.positions()}
 	j.Positions = temp.positions()
-	p := j.plan(h.keys)
-	if err = h.checkGrowth(ctx, p); err != nil {
+	p := j.plan(&h.members)
+	if err = h.checkGrowth(ctx, p, t); err != nil {
 		return err
 	}
 	// Persist both layouts before replacing any chains. After a crash,
@@ -116,14 +116,14 @@ func (h *linuxSourceHost) grow(ctx context.Context, t Targets) error {
 	return h.finishGrowth(ctx)
 }
 
-func (h *linuxSourceHost) checkGrowth(ctx context.Context, p *ipSourceObjects) error {
+func (h *linuxSourceHost) checkGrowth(ctx context.Context, p *ipSourceObjects, t Targets) error {
 	// Inspect foreign rules against the enlarged target list too. The old
 	// xt links still describe the currently installed private chains.
 	now, err := p.inspect(ctx)
 	if err != nil || now.conflict != nil {
 		return errors.Join(err, now.conflict)
 	}
-	return h.checkConfig(ctx, p.cfg, true, now.used)
+	return h.checkConfig(ctx, p.cfg, &t, now.used)
 }
 
 func (p *ipSourceObjects) replaceFirewall(ctx context.Context, snapshot string) error {
@@ -137,16 +137,12 @@ func (p *ipSourceObjects) replaceFirewall(ctx context.Context, snapshot string) 
 	var batch strings.Builder
 	batch.WriteString(remove)
 	batch.WriteString(p.nftScript())
-	if err = p.writeElements(ctx, p.keys, &batch); err != nil {
-		return err
-	}
-	_, err = returnCommand(ctx, batch.String(), "nft", "-f", "-")
-	return err
+	return p.applyTable(ctx, &batch)
 }
 
 func (h *linuxSourceHost) finishGrowth(ctx context.Context) error {
 	j := h.state
-	p := j.plan(h.keys)
+	p := j.plan(&h.members)
 	p.previous = nil
 	now, err := p.inspect(ctx)
 	if err != nil || now.conflict != nil {
@@ -176,8 +172,8 @@ func (h *linuxSourceHost) finishGrowth(ctx context.Context) error {
 	return nil
 }
 
-func (j *sourceJournal) plan(keys flowKeys) *ipSourceObjects {
-	p := &ipSourceObjects{cfg: j.Config, token: j.Token, keys: keys, indices: j.Positions}
+func (j *sourceJournal) plan(members *lanMembers) *ipSourceObjects {
+	p := &ipSourceObjects{cfg: j.Config, token: j.Token, members: members, indices: j.Positions}
 	if prev := j.Previous; prev != nil {
 		before := j.Config
 		before.Forwarded, before.DedicatedTCP = prev.LAN, prev.TCP

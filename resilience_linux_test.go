@@ -65,7 +65,7 @@ func testExpansion(ctx context.Context, t *testing.T, d *Dialer, run func(string
 			flushMembers(ctx, t, e.set)
 		}
 	})
-	if _, err = h.inspectLive(ctx, true, time.Now().Add(refreshInterval)); err != nil {
+	if err = h.members.renew(ctx, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = inspectJournal(d.cfg.StateDir); err != nil {
@@ -137,7 +137,7 @@ func testXTLimit(ctx context.Context, t *testing.T, cfg Config, run func(string,
 	now := time.Unix(10000, 0)
 	for i := range repairLimit + 1 {
 		run(xtTool(cfg.Firewall, false), "-t", xtMangle, "-F")
-		fixed, e := h.inspectLive(ctx, true, now.Add(time.Duration(i)*maxMerge))
+		fixed, e := h.inspectLive(ctx, true, now.Add(time.Duration(i)*maxMerge), cfg.targets())
 		if i < repairLimit {
 			if !fixed || e != nil {
 				t.Fatal(i, fixed, e)
@@ -215,9 +215,11 @@ func TestWithdrawalDuringDial(t *testing.T) {
 	if !errors.Is(dial.Err(), context.Canceled) {
 		t.Fatal("dial still active")
 	}
-	if err = d.SetTargets(ctx, cfg.targets()); err != nil {
-		t.Fatal(err)
-	}
+	// Simulate publication after successful preflight. Reauthorization
+	// must not revive the canceled attempt.
+	d.mu.Lock()
+	d.applyLocked(cfg.targets())
+	d.mu.Unlock()
 	if err = d.validateAttempt(dial, a); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}

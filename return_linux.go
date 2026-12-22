@@ -20,21 +20,33 @@ import (
 
 	"github.com/djylb/cfgfile/statefile"
 	"github.com/djylb/lifecycle"
-	"golang.org/x/sys/unix"
 )
 
 const claimName = "@sourcereturn"
 
 const commandTimeout = 4 * time.Second
 
+type dialerPlatform struct {
+	paused, renewalErr error
+	updates            chan struct{}
+	pauseSince         time.Time
+	inspection         sync.Mutex
+}
+
+func (s *dialerPlatform) pauseLocked() error {
+	if s.paused == nil && s.renewalErr == nil {
+		return nil
+	}
+	return errors.Join(ErrTemporary, s.paused, s.renewalErr)
+}
+
 type linuxSourceHost struct {
 	mu      sync.Mutex
 	repairs [repairLimit]time.Time
-	refresh time.Time
 	epoch   uint64
 	returnObjects
 
-	keys       map[lanKey]time.Time
+	members    lanMembers
 	routing    Resources // immutable while TCP dials run concurrently with UDP updates
 	files      journalFiles
 	dir        string
@@ -86,7 +98,15 @@ func open(ctx context.Context, cfg Config) (*Dialer, error) {
 
 	s.guarded.Store(h.state.Guard.Token != "")
 	notices := s.notifications()
-	if err = s.scope.Go("sourcereturn monitor", func(ctx context.Context) error { return s.watch(ctx, notices) }); err != nil {
+	if len(cfg.Forwarded) > 0 {
+		err = s.scope.Go("LAN lease renewal", func(ctx context.Context) error {
+			return s.renewLeases(ctx, notices, h.members.renew)
+		})
+	}
+	if err == nil {
+		err = s.scope.Go("sourcereturn monitor", func(ctx context.Context) error { return s.watch(ctx, notices) })
+	}
+	if err != nil {
 		s.scope.Close(err)
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
@@ -202,22 +222,22 @@ func recoverDir(ctx context.Context, stateDir string, remove bool) error {
 }
 
 func (h *linuxSourceHost) plan() *ipSourceObjects {
-	return h.state.plan(h.keys)
+	return h.state.plan(&h.members)
 }
 
 func (h *linuxSourceHost) setState(j sourceJournal) {
 	h.state = j
-	if len(j.Config.Forwarded) > 0 && h.keys == nil {
-		h.keys = make(map[lanKey]time.Time)
+	p := h.plan()
+	h.driver = p
+	h.members.mu.Lock()
+	defer h.members.mu.Unlock()
+	h.members.plan = p
+	if len(j.Config.Forwarded) > 0 && h.members.keys == nil {
+		h.members.keys = make(flowKeys)
 	}
-	h.driver = h.plan()
 }
 
-func (h *linuxSourceHost) check(ctx context.Context) (bool, error) {
-	return h.inspectLive(ctx, true, time.Now())
-}
-
-func (h *linuxSourceHost) inspectLive(ctx context.Context, repair bool, now time.Time) (bool, error) {
+func (h *linuxSourceHost) inspectLive(ctx context.Context, repair bool, now time.Time, active Targets) (bool, error) {
 	h.mu.Lock()
 	if h.release == nil {
 		h.mu.Unlock()
@@ -241,7 +261,7 @@ func (h *linuxSourceHost) inspectLive(ctx context.Context, repair bool, now time
 	// may update the live keys while the system tools run.
 	current, err := driver.inspect(ctx)
 	if err == nil {
-		err = h.checkConfig(ctx, cfg, true, nil)
+		err = h.checkConfig(ctx, cfg, &active, nil)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -251,25 +271,7 @@ func (h *linuxSourceHost) inspectLive(ctx context.Context, repair bool, now time
 	if err != nil {
 		return false, err
 	}
-	fixed, err := h.repair(ctx, current, repair, now)
-	if err != nil {
-		return false, err
-	}
-	for k, end := range h.keys {
-		if !end.IsZero() && !now.Before(end) {
-			delete(h.keys, k)
-		}
-	}
-	if !now.Before(h.refresh) {
-		if err = h.plan().elements(ctx, h.keys); err != nil {
-			if errors.Is(err, unix.ENOENT) {
-				return fixed, errMissing
-			}
-			return fixed, err
-		}
-		h.refresh = now.Add(refreshInterval)
-	}
-	return fixed, nil
+	return h.repair(ctx, current, repair, now)
 }
 
 func (h *linuxSourceHost) cleanup(ctx context.Context) error {
@@ -292,7 +294,7 @@ func (h *linuxSourceHost) releaseObjects(ctx context.Context) error {
 	return h.returnObjects.release(ctx, func(verified bool) error {
 		// Legacy xtables can use the bit independently of our private
 		// identities. A conflict permits only a read for natural expiry.
-		conflicts := h.checkConfig(ctx, h.state.Config, false, nil)
+		conflicts := h.checkConfig(ctx, h.state.Config, nil, nil)
 		if err := h.clearMarks(ctx, verified && conflicts == nil); err != nil {
 			return errors.Join(err, conflicts)
 		}
@@ -306,6 +308,9 @@ func (h *linuxSourceHost) close(ctx context.Context) error {
 	if h.release == nil {
 		return nil
 	}
+	h.members.mu.Lock()
+	h.members.closed = true
+	h.members.mu.Unlock()
 	if err := h.cleanup(ctx); err != nil {
 		return err
 	}

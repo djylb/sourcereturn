@@ -17,6 +17,8 @@ type Targets struct {
 
 // SetTargets replaces all active endpoint lists. It aborts only connections
 // that lose authorization, keeping the original reservations until Close.
+// After validation, withdrawals take effect even if additions fail. A newer
+// update can supersede unpublished additions and cause context.Canceled.
 func (s *Dialer) SetTargets(ctx context.Context, targets Targets) error {
 	return s.updateTargets(ctx, targets, false)
 }
@@ -32,28 +34,10 @@ func (s *Dialer) updateTargets(ctx context.Context, targets Targets, udpOnly boo
 		return err
 	}
 	defer s.pending.Done()
-	s.mu.Lock()
-	if s.updates == nil {
-		s.updates = make(chan struct{}, 1)
-	}
-	updates := s.updates
-	s.mu.Unlock()
-	select {
-	case updates <- struct{}{}:
-		defer func() { <-updates }()
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.done:
-		return net.ErrClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if udpOnly {
-		targets.DedicatedTCP = s.cfg.DedicatedTCP
-		targets.Forwarded = s.cfg.Forwarded
-	}
-	return s.setTargets(ctx, targets)
+	return s.setTargets(ctx, targets, udpOnly)
 }
 
 // Each attempt holds an immutable admission snapshot. Only publication and
@@ -77,8 +61,8 @@ func (s *Dialer) startAttempt(ctx context.Context, proto string, targets []netip
 	if err := ctx.Err(); err != nil {
 		return nil, ctx, err
 	}
-	if s.paused != nil {
-		return nil, ctx, s.paused
+	if err := s.pauseLocked(); err != nil {
+		return nil, ctx, err
 	}
 	if len(targets) == 0 {
 		return nil, ctx, ErrDenied
@@ -118,8 +102,8 @@ func (s *Dialer) validateAttempt(ctx context.Context, a *attempt) error {
 	if s.closed || s.fault != nil {
 		return errors.Join(net.ErrClosed, s.fault)
 	}
-	if s.paused != nil {
-		return s.paused
+	if err := s.pauseLocked(); err != nil {
+		return err
 	}
 	if s.generation != a.generation && !a.allowed(s.cfg.targets()) {
 		return ErrDenied

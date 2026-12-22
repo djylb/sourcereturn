@@ -6,7 +6,8 @@
 //
 // Errors match ErrInvalid for invalid configuration or unreadable host and
 // journal state, ErrConflict for ownership conflicts, ErrDenied for failed
-// admission checks and net.ErrClosed for a closed dialer.
+// admission checks, ErrTemporary during an admission pause and net.ErrClosed
+// for a closed dialer.
 package sourcereturn
 
 import (
@@ -73,7 +74,7 @@ type Config struct {
 	// enumeration is incomplete. Nil selects the operating system.
 	InterfaceAddrs func() ([]netip.Addr, error)
 	// CheckInterval controls runtime readback. Zero selects one second.
-	// Live key renewal also triggers a check at least once a minute.
+	// The monitor checks at least once a minute. LAN leases renew independently.
 	CheckInterval time.Duration
 	// Reserved excludes resources even when explicitly requested.
 	Reserved Reservations
@@ -191,8 +192,8 @@ func validateTargets(protocol string, targets []netip.AddrPort) error {
 }
 
 type sourceHost interface {
-	// check restores missing owned objects and rejects foreign conflicts.
-	check(ctx context.Context) (bool, error)
+	// inspectLive restores missing owned objects and rejects foreign conflicts.
+	inspectLive(ctx context.Context, repair bool, now time.Time, active Targets) (bool, error)
 	close(ctx context.Context) error
 	dial(ctx context.Context, source netip.Addr, target netip.AddrPort, lan string) (net.Conn, error)
 }
@@ -200,11 +201,10 @@ type sourceHost interface {
 // Dialer owns the host claim, reverse routing and all dial sockets. Its methods
 // are safe for concurrent use. Use Open to obtain a live dialer and keep its pointer.
 type Dialer struct {
+	dialerPlatform
 	failed     map[endpoint]bool
-	updates    chan struct{}
 	generation uint64
 	attempts   map[*attempt]struct{}
-	paused     error
 	guarded    atomic.Bool
 	cleanupErr error
 	fault      error
@@ -217,35 +217,33 @@ type Dialer struct {
 	doneOnce   sync.Once
 	mu         sync.Mutex
 	cleanupMu  sync.Mutex
-	inspection sync.Mutex
 	closed     bool
 }
 
-type lanKey struct {
-	endpoint
-	visitor netip.AddrPort
-}
-type flowKeys map[lanKey]time.Time
-type retireFlow func(flowKeys) error
+type retireFlow func(*flowBatch) error
 
 type sourceConn struct {
 	net.Conn
-	owner    *Dialer
-	endpoint endpoint
-	lan      string
-	udp      []netip.AddrPort
-	retire   retireFlow
-	once     sync.Once
-	err      error
+	owner      *Dialer
+	endpoint   endpoint
+	lan        string
+	udp        []netip.AddrPort
+	retire     retireFlow
+	socketOnce sync.Once
+	once       sync.Once
+	err        error
 }
 
 func (c *sourceConn) Close() error { return c.closeInto(nil) }
-func (c *sourceConn) closeInto(batch flowKeys) error {
+func (c *sourceConn) closeSocket() {
+	c.socketOnce.Do(func() { c.err = c.Conn.Close() })
+}
+
+func (c *sourceConn) closeInto(batch *flowBatch) error {
+	c.closeSocket()
 	c.once.Do(func() {
 		if c.retire != nil {
-			c.err = c.retire(batch)
-		} else {
-			c.err = c.Conn.Close()
+			c.err = errors.Join(c.err, c.retire(batch))
 		}
 		c.owner.mu.Lock()
 		delete(c.owner.live, c)
@@ -266,6 +264,17 @@ func (s *Dialer) finish() { s.doneOnce.Do(func() { close(s.done) }) }
 // Done returns a channel that is closed once the dialer stops, after a
 // runtime conflict or Close, and its host cleanup attempt has finished.
 func (s *Dialer) Done() <-chan struct{} { return s.done }
+
+// PauseErr reports a temporary admission pause and its cause. It returns
+// nil after recovery or shutdown. Use Err for a terminal failure.
+func (s *Dialer) PauseErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.fault != nil {
+		return nil
+	}
+	return s.pauseLocked()
+}
 
 // Err reports a stopped watcher or an explicitly closed return path.
 func (s *Dialer) Err() error {

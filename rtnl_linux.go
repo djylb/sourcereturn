@@ -227,6 +227,7 @@ func (p *ipSourceObjects) changeRouting(ctx context.Context, i int, add bool, sn
 		if _, err = exchange(ctx, unix.NETLINK_ROUTE, msg); err != nil {
 			return diagnostic(objectName(i), err)
 		}
+		p.acknowledge()
 	}
 	return nil
 }

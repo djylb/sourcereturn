@@ -21,13 +21,23 @@ func temporary(err error) bool {
 		return false
 	}
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		if exit.ProcessState != nil && exit.ExitCode() == -1 {
+			return true
+		}
 		msg := strings.ToLower(string(exit.Stderr))
-		if strings.Contains(msg, "no buffer space available") || strings.Contains(msg, "interrupted system call") || strings.Contains(msg, "xtables lock") {
+		for _, fragment := range []string{"no buffer space available", "interrupted system call", "xtables lock", "too many open files", "cannot allocate memory", "out of memory"} {
+			if strings.Contains(msg, fragment) {
+				return true
+			}
+		}
+	}
+	for _, cause := range []error{context.DeadlineExceeded, unix.EINTR, unix.ENOBUFS, unix.EAGAIN, unix.EBUSY, unix.EMFILE, unix.ENFILE, unix.ENOMEM, errMissing, ErrTemporary} {
+		if errors.Is(err, cause) {
 			return true
 		}
 	}
 	var n net.Error
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, unix.EINTR) || errors.Is(err, unix.ENOBUFS) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EBUSY) || errors.Is(err, errMissing) || errors.As(err, &n) && n.Timeout()
+	return errors.As(err, &n) && n.Timeout()
 }
 
 func bounded(ctx context.Context, try func(context.Context) error) error {

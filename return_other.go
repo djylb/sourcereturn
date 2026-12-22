@@ -11,6 +11,12 @@ import (
 	"path/filepath"
 )
 
+// Unsupported platforms have no monitor, update queue or LAN members.
+type dialerPlatform struct{}
+type flowBatch struct{}
+
+func (*dialerPlatform) pauseLocked() error { return nil }
+
 // open is the platform implementation of Open.
 func open(ctx context.Context, cfg Config) (*Dialer, error) {
 	if err := ctx.Err(); err != nil {
@@ -59,5 +65,5 @@ func (*Dialer) openUDP(_ context.Context, _ netip.AddrPort, _ *attempt, _ []neti
 	return nil, errors.ErrUnsupported
 }
 
-func (*Dialer) setTargets(_ context.Context, _ Targets) error { return errors.ErrUnsupported }
-func removeUDPGuard(_ context.Context, _ string) error        { return errors.ErrUnsupported }
+func (*Dialer) setTargets(_ context.Context, _ Targets, _ bool) error { return errors.ErrUnsupported }
+func removeUDPGuard(_ context.Context, _ string) error                { return errors.ErrUnsupported }

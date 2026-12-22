@@ -21,13 +21,14 @@ import (
 )
 
 const (
-	reviewSuite = "review"
-	reloadSuite = "reload"
-	guardSuite  = "guard"
-	nftTool     = "nft"
-	lanSuite    = "lan"
-	clientIPv4  = "192.0.2.2"
-	clientIPv6  = "2001:db8::2"
+	updatesSuite = "updates"
+	reviewSuite  = "review"
+	reloadSuite  = "reload"
+	guardSuite   = "guard"
+	nftTool      = "nft"
+	lanSuite     = "lan"
+	clientIPv4   = "192.0.2.2"
+	clientIPv6   = "2001:db8::2"
 )
 
 // The parent only launches unshare. Check its namespace inode again inside
@@ -41,7 +42,7 @@ func TestNetworkNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getenv("SOURCERETURN_PARENT_NS") == "" {
-		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft"} {
+		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, updatesSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft"} {
 			t.Run(suite, func(t *testing.T) { runIsolated(t, ns, suite) })
 		}
 		return
@@ -65,27 +66,23 @@ func TestNetworkNamespace(t *testing.T) {
 	if err != nil || inherited != os.Getenv("SOURCERETURN_PARENT_NS") {
 		t.Fatal("cannot confirm parent namespace", err)
 	}
-	if os.Getenv("SOURCERETURN_SUITE") == lanSuite {
+	suite := os.Getenv("SOURCERETURN_SUITE")
+	switch {
+	case suite == lanSuite:
 		testForwarded(t, ns)
-		return
-	}
-	if suite := os.Getenv("SOURCERETURN_SUITE"); strings.HasPrefix(suite, "xt-") {
+	case strings.HasPrefix(suite, "xt-"):
 		testXT(t, ns, suite)
-		return
-	}
-	if os.Getenv("SOURCERETURN_SUITE") == mappedSuite {
+	case suite == mappedSuite:
 		testTranslation(t)
-		return
-	}
-	if os.Getenv("SOURCERETURN_SUITE") == reloadSuite {
+	case suite == reloadSuite:
 		testReload(t)
-		return
-	}
-	if os.Getenv("SOURCERETURN_SUITE") == reviewSuite {
+	case suite == updatesSuite:
+		testTargetUpdates(t)
+	case suite == reviewSuite:
 		testLANReview(t, ns)
-		return
+	default:
+		testDualReturn(t, ns)
 	}
-	testDualReturn(t, ns)
 }
 
 func runIsolated(t *testing.T, ns, suite string) {

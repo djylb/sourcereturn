@@ -139,11 +139,7 @@ func (p *ipSourceObjects) add(ctx context.Context, i int) error {
 		}
 		var batch strings.Builder
 		batch.WriteString(p.nftScript())
-		if err := p.writeElements(ctx, p.keys, &batch); err != nil {
-			return err
-		}
-		_, err := returnCommand(ctx, batch.String(), "nft", "-f", "-")
-		return err
+		return p.applyTable(ctx, &batch)
 	}
 	return p.changeRouting(ctx, i, true, "")
 }

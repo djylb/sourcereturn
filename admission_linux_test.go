@@ -19,7 +19,7 @@ type monitoredHost struct {
 	checks, closes atomic.Int32
 }
 
-func (h *monitoredHost) check(_ context.Context) (bool, error) {
+func (h *monitoredHost) inspectLive(context.Context, bool, time.Time, Targets) (bool, error) {
 	if h.checks.Add(1) == 1 {
 		return true, nil
 	}

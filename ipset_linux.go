@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/mdlayher/netlink"
@@ -15,20 +17,22 @@ import (
 // nfnetlink ip_set.h. Protocol 6 and hash:ip,port revision 1 support
 // both families and per-entry timeouts without a userspace set tool.
 const (
-	setNameAttr = 2
-	setTypeAttr = 3
-	setRevision = 4
-	setFamily   = 5
-	setCreate   = 2
-	setDestroy  = 3
-	setAdd      = 9
-	setHeader   = 12
-	setProtocol = 6
-	setType     = "hash:ip,port"
-	setData     = 7
-	setTimeout  = 6
-	setProto    = 7
-	setPort     = 4
+	setNameAttr    = 2
+	setTypeAttr    = 3
+	setRevision    = 4
+	setFamily      = 5
+	setCreate      = 2
+	setDestroy     = 3
+	setAdd         = 9
+	setHeader      = 12
+	setProtocol    = 6
+	setType        = "hash:ip,port"
+	setData        = 7
+	setTimeout     = 6
+	setProto       = 7
+	setPort        = 4
+	setMaxElem     = 19
+	errSetHashFull = unix.Errno(4352) // IPSET_ERR_HASH_FULL
 )
 
 func (e lanEndpoint) setCommand(ctx context.Context, cmd netlink.HeaderType) error {
@@ -45,6 +49,9 @@ func (e lanEndpoint) setCommand(ctx context.Context, cmd netlink.HeaderType) err
 		a.Nested(setData, func(d *netlink.AttributeEncoder) error {
 			d.ByteOrder = binary.BigEndian
 			d.Uint32(setTimeout|unix.NLA_F_NET_BYTEORDER, 0)
+			// maxelem limits growth, not the initial allocation. Use the
+			// entire 32-bit field instead of the default 65,536 members.
+			d.Uint32(setMaxElem|unix.NLA_F_NET_BYTEORDER, math.MaxUint32)
 			return nil
 		})
 	case setHeader, setDestroy:
@@ -106,6 +113,9 @@ func (p *ipSourceObjects) xtSets(ctx context.Context, cmd netlink.HeaderType) (i
 		case errors.Is(err, unix.ENOENT):
 			if cmd == setCreate {
 				result = e.setCommand(ctx, setCreate)
+				if result == nil {
+					p.acknowledge()
+				}
 			}
 		case err != nil:
 			result = errors.Join(result, diagnostic(e.set, err))
@@ -131,6 +141,14 @@ func (p *ipSourceObjects) xtSets(ctx context.Context, cmd netlink.HeaderType) (i
 	})
 	return count, result
 }
+
+func setWriteError(err error) error {
+	if errors.Is(err, errSetHashFull) {
+		return fmt.Errorf("LAN ipset hash is full, wait for expired flow keys to be released: %w", errors.Join(ErrTemporary, err))
+	}
+	return err
+}
+
 func (e lanEndpoint) appendSet(messages []netlink.Message, group []timedKey) ([]netlink.Message, error) {
 	for _, k := range group {
 		v := k.visitor

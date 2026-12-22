@@ -115,14 +115,23 @@ func (r *returnObjects) installObserved(ctx context.Context, observed sourceInsp
 		if err = r.save(r.state); err != nil {
 			return restored, err
 		}
-		if p, ok := r.driver.(*ipSourceObjects); ok && i >= returnLAN {
-			err = p.changeRouting(ctx, i, true, observed.partialLAN[i-returnLAN])
+		if p, ok := r.driver.(*ipSourceObjects); ok {
+			// A multi-interface or dual-stack install can commit only a
+			// prefix. Track acknowledgements on this writer alone.
+			writer := *p
+			writer.wrote = &restored
+			if i >= returnLAN {
+				err = writer.changeRouting(ctx, i, true, observed.partialLAN[i-returnLAN])
+			} else {
+				err = writer.add(ctx, i)
+			}
 		} else {
 			err = r.driver.add(ctx, i)
 		}
 		if err != nil {
 			return restored, mutationError(err)
 		}
+		restored = true
 		updated, e := r.driver.inspect(ctx)
 		if e != nil {
 			return restored, e
@@ -148,7 +157,6 @@ func (r *returnObjects) installObserved(ctx context.Context, observed sourceInsp
 		if err = verifyStable(now, updated); err != nil {
 			return true, err
 		}
-		restored = true
 	}
 	return restored, nil
 }

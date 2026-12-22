@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -162,7 +163,28 @@ func (f *udpFlow) drainError() {
 	})
 }
 
-func (s *Dialer) setTargets(ctx context.Context, t Targets) error {
+func (t Targets) config() Config {
+	return Config{Forwarded: t.Forwarded, DedicatedTCP: t.DedicatedTCP, DedicatedUDP: t.DedicatedUDP}
+}
+
+func (t Targets) intersect(old Targets) Targets {
+	keep := func(list []netip.AddrPort, protocol, lan string) []netip.AddrPort {
+		return slices.DeleteFunc(slices.Clone(list), func(ap netip.AddrPort) bool {
+			return !t.allows(protocol, ap, lan)
+		})
+	}
+	out := Targets{DedicatedTCP: keep(old.DedicatedTCP, tcpProtocol, ""), DedicatedUDP: keep(old.DedicatedUDP, udpProtocol, "")}
+	for _, f := range old.Forwarded {
+		f.TCP = keep(f.TCP, tcpProtocol, f.Interface)
+		f.UDP = keep(f.UDP, udpProtocol, f.Interface)
+		if len(f.TCP)+len(f.UDP) != 0 {
+			out.Forwarded = append(out.Forwarded, f)
+		}
+	}
+	return out
+}
+
+func (s *Dialer) setTargets(ctx context.Context, t Targets, udpOnly bool) error {
 	h, ok := s.host.(*linuxSourceHost)
 	if !ok {
 		return errors.ErrUnsupported
@@ -170,21 +192,77 @@ func (s *Dialer) setTargets(ctx context.Context, t Targets) error {
 	t.Forwarded = cloneLAN(t.Forwarded)
 	t.DedicatedTCP = slices.Clone(t.DedicatedTCP)
 	t.DedicatedUDP = slices.Clone(t.DedicatedUDP)
+	s.mu.Lock()
+	if udpOnly {
+		t.DedicatedTCP, t.Forwarded = s.cfg.DedicatedTCP, s.cfg.Forwarded
+	}
+	if err := t.config().validateLists(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if s.updates == nil {
+		s.updates = make(chan struct{}, 1)
+	}
+	updates := s.updates
+	// Fence revoked attempts and sockets before queuing behind any host
+	// work. A superseded writer must never publish its additions.
+	kept := t.intersect(s.cfg.targets())
+	removed := s.applyLocked(kept)
+	generation := s.generation
+	s.mu.Unlock()
+	if err := s.closeRemoved(ctx, removed); err != nil {
+		return err
+	}
+	select {
+	case updates <- struct{}{}:
+		defer func() { <-updates }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return net.ErrClosed
+	}
+	return s.commitTargets(ctx, h, t, kept, generation)
+}
+
+func (s *Dialer) commitTargets(ctx context.Context, h *linuxSourceHost, t, kept Targets, generation uint64) error {
 	h.mu.Lock()
-	err := h.authorizeTargets(ctx, t)
+	s.mu.Lock()
+	err := s.updateStatusLocked(ctx, generation)
+	s.mu.Unlock()
+	if err == nil {
+		err = h.authorizeTargets(ctx, t, kept)
+	}
 	pending := h.state.Next != nil
 	s.guarded.Store(h.state.Guard.Token != "")
 	h.mu.Unlock()
+	s.mu.Lock()
 	if pending {
-		return errors.Join(err, s.applyTargets(ctx, Targets{}))
+		removed := s.applyLocked(Targets{})
+		s.mu.Unlock()
+		return errors.Join(err, s.closeRemoved(ctx, removed))
 	}
+	defer s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	return s.applyTargets(ctx, t)
+	if err = s.updateStatusLocked(ctx, generation); err != nil {
+		return err
+	}
+	s.cfg.DedicatedTCP, s.cfg.DedicatedUDP, s.cfg.Forwarded = t.DedicatedTCP, t.DedicatedUDP, t.Forwarded
+	return nil
 }
 
-func (h *linuxSourceHost) authorizeTargets(ctx context.Context, t Targets) error {
+func (s *Dialer) updateStatusLocked(ctx context.Context, generation uint64) error {
+	if s.closed || s.fault != nil {
+		return errors.Join(net.ErrClosed, s.fault)
+	}
+	if generation != s.generation {
+		return context.Canceled
+	}
+	return ctx.Err()
+}
+
+func (h *linuxSourceHost) authorizeTargets(ctx context.Context, t, kept Targets) error {
 	if h.state.Previous != nil {
 		if err := h.resumeGrowth(ctx); err != nil {
 			return err
@@ -194,18 +272,20 @@ func (h *linuxSourceHost) authorizeTargets(ctx context.Context, t Targets) error
 		return ErrCleanupRequired
 	}
 	c := h.state.Config
-	requested := Config{Forwarded: t.Forwarded, DedicatedTCP: t.DedicatedTCP, DedicatedUDP: t.DedicatedUDP}
-	if err := requested.validateResources(); err != nil {
-		return err
-	}
-	grow := false
+	requested := t.config()
+	grow, recheck := false, false
 	for _, g := range requested.groups() {
 		if !g.lan && g.protocol == udpProtocol {
 			continue
 		}
 		for _, ap := range g.targets {
+			if device, _ := c.lan(g.protocol, ap); device != "" && device != g.device {
+				return conflict(ErrTargetConflict, fmt.Sprintf("%s %s reserved on %s until Close, reopen to move it", g.protocol, ap, device))
+			}
 			if !c.targets().allows(g.protocol, ap, g.device) {
 				grow = true
+			} else if !kept.allows(g.protocol, ap, g.device) {
+				recheck = true
 			}
 		}
 	}
@@ -214,13 +294,18 @@ func (h *linuxSourceHost) authorizeTargets(ctx context.Context, t Targets) error
 			return err
 		}
 	}
-	if slices.Equal(t.DedicatedUDP, c.DedicatedUDP) {
-		return nil
+	if !slices.Equal(t.DedicatedUDP, c.DedicatedUDP) {
+		return h.replaceUDP(ctx, t)
 	}
-	return h.replaceUDP(ctx, t.DedicatedUDP)
+	// Reusing an existing reservation still requires a ready endpoint.
+	if !grow && (recheck || !slices.Equal(kept.DedicatedUDP, t.DedicatedUDP)) {
+		return h.checkGrowth(ctx, h.plan(), t)
+	}
+	return nil
 }
 
-func (h *linuxSourceHost) replaceUDP(ctx context.Context, targets []netip.AddrPort) error {
+func (h *linuxSourceHost) replaceUDP(ctx context.Context, t Targets) error {
+	targets := t.DedicatedUDP
 	c := h.state.Config
 	if len(targets) > 0 && c.lanOnly() && c.LANMark == 0 {
 		return ErrDenied
@@ -238,7 +323,7 @@ func (h *linuxSourceHost) replaceUDP(ctx context.Context, targets []netip.AddrPo
 	if now.conflict != nil {
 		return now.conflict
 	}
-	if err = h.checkConfig(ctx, c, true, now.used); err != nil {
+	if err = h.checkConfig(ctx, c, &t, now.used); err != nil {
 		return err
 	}
 	if now.guard != "" && now.guard != h.state.Guard.Snapshot {
@@ -258,11 +343,11 @@ func (h *linuxSourceHost) replaceUDP(ctx context.Context, targets []netip.AddrPo
 		return now.conflict
 	}
 	g := udpGuard{Token: newToken(), Ports: udpPorts(h.state.Guard.Ports, targets)}
-	return h.updateNFT(ctx, now, &udpChange{Guard: g, Targets: targets, Live: true})
+	_, err = h.updateNFT(ctx, now, &udpChange{Guard: g, Targets: targets, Live: true})
+	return err
 }
 
-func (s *Dialer) applyTargets(ctx context.Context, t Targets) error {
-	s.mu.Lock()
+func (s *Dialer) applyLocked(t Targets) []*sourceConn {
 	for a := range s.attempts {
 		if !a.allowed(t) {
 			a.cancel()
@@ -283,20 +368,28 @@ func (s *Dialer) applyTargets(ctx context.Context, t Targets) error {
 			delete(s.live, c)
 		}
 	}
-	s.mu.Unlock()
-	batch := make(flowKeys)
+	return removed
+}
+
+func (s *Dialer) closeRemoved(ctx context.Context, removed []*sourceConn) error {
+	var batch flowBatch
 	var errs []error
 	for _, c := range removed {
 		if tcp, ok := c.Conn.(interface{ SetLinger(seconds int) error }); ok {
 			_ = tcp.SetLinger(0)
 		}
-		if err := c.closeInto(batch); err != nil {
+		c.closeSocket()
+	}
+	// A concurrent Close can already be waiting for a member write.
+	// Join that work only after every revoked socket has been closed.
+	for _, c := range removed {
+		if err := c.closeInto(&batch); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if len(batch) > 0 {
+	if len(batch.keys) > 0 {
 		if h, ok := s.host.(*linuxSourceHost); ok {
-			errs = append(errs, h.retireBatch(context.WithoutCancel(ctx), batch))
+			errs = append(errs, h.members.retireBatch(context.WithoutCancel(ctx), batch.keys))
 		}
 	}
 	return errors.Join(errs...)

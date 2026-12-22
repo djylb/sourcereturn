@@ -59,10 +59,7 @@ func testLivePorts(ctx context.Context, t *testing.T, d *Dialer, targets []netip
 	visitor := netip.AddrPortFrom(netip.MustParseAddr(clientIPv4), visitorPort)
 	keep := newFlow(ctx, t, d, visitor, targets[1])
 	revoke := newFlow(ctx, t, d, netip.AddrPortFrom(visitor.Addr(), visitorPort+1), targets[0])
-	if err = d.SetTargets(ctx, Targets{DedicatedUDP: []netip.AddrPort{visitor}}); !errors.Is(err, ErrNotLocal) {
-		t.Fatal(err)
-	}
-	if err = d.SetTargets(ctx, Targets{DedicatedUDP: targets[1:]}); err != nil {
+	if err = d.SetTargets(ctx, Targets{DedicatedUDP: []netip.AddrPort{targets[1], visitor}}); !errors.Is(err, ErrNotLocal) {
 		t.Fatal(err)
 	}
 	if _, err = revoke.Write(nil); !errors.Is(err, net.ErrClosed) {
@@ -70,6 +67,12 @@ func testLivePorts(ctx context.Context, t *testing.T, d *Dialer, targets []netip
 	}
 	if _, err = d.DialUDP(ctx, visitor, targets[0]); !errors.Is(err, ErrDenied) {
 		t.Fatal("revoked target", err)
+	}
+	if _, err = d.DialUDP(ctx, visitor, visitor); !errors.Is(err, ErrDenied) {
+		t.Fatal("failed addition", err)
+	}
+	if err = d.SetTargets(ctx, Targets{DedicatedUDP: targets[1:]}); err != nil {
+		t.Fatal(err)
 	}
 	srv := listenUDP(ctx, t, targets[1])
 	defer checkClose(t, srv, nil)
