@@ -1,0 +1,149 @@
+//go:build linux && !android
+
+package sourcereturn
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"net/netip"
+	"time"
+
+	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// nfnetlink ip_set.h. Protocol 6 and hash:ip,port revision 1 support
+// both families and per-entry timeouts without a userspace set tool.
+const (
+	setNameAttr = 2
+	setTypeAttr = 3
+	setRevision = 4
+	setFamily   = 5
+	setCreate   = 2
+	setDestroy  = 3
+	setAdd      = 9
+	setHeader   = 12
+	setProtocol = 6
+	setType     = "hash:ip,port"
+	setData     = 7
+	setTimeout  = 6
+	setProto    = 7
+	setPort     = 4
+)
+
+func (e lanEndpoint) setCommand(ctx context.Context, cmd netlink.HeaderType, v netip.AddrPort, end time.Time) error {
+	a := netlink.NewAttributeEncoder()
+	a.Uint8(1, setProtocol)
+	a.String(setNameAttr, e.set)
+	flags := netlink.Request
+	switch cmd {
+	case setCreate:
+		flags |= netlink.Excl | netlink.Create
+		a.String(setTypeAttr, setType)
+		a.Uint8(setRevision, 1)
+		a.Uint8(setFamily, familyID(e.target.Addr().Is6()))
+		a.Nested(setData, func(d *netlink.AttributeEncoder) error {
+			d.ByteOrder = binary.BigEndian
+			d.Uint32(setTimeout|unix.NLA_F_NET_BYTEORDER, 0)
+			return nil
+		})
+	case setAdd:
+		a.Nested(setData, func(d *netlink.AttributeEncoder) error {
+			d.ByteOrder = binary.BigEndian
+			d.Nested(1, func(ip *netlink.AttributeEncoder) error {
+				kind := uint16(1)
+				if v.Addr().Is6() {
+					kind++
+				}
+				ip.Bytes(kind|unix.NLA_F_NET_BYTEORDER, v.Addr().AsSlice())
+				return nil
+			})
+			proto := byte(unix.IPPROTO_TCP)
+			if e.protocol == udpProtocol {
+				proto = unix.IPPROTO_UDP
+			}
+			d.Uint8(setProto, proto)
+			d.Uint16(setPort|unix.NLA_F_NET_BYTEORDER, v.Port())
+			var ttl uint32
+			if !end.IsZero() {
+				seconds := max(1, time.Until(end)/time.Second+1)
+				if seconds > lateWindow/time.Second+1 {
+					return ErrInvalid
+				}
+				ttl = uint32(seconds)
+			}
+			d.Uint32(setTimeout|unix.NLA_F_NET_BYTEORDER, ttl)
+			return nil
+		})
+	case setHeader, setDestroy:
+	default:
+		return ErrInvalid
+	}
+	if cmd != setHeader {
+		flags |= netlink.Acknowledge
+	}
+	data, err := a.Encode()
+	if err != nil {
+		return err
+	}
+	msg := netlink.Message{Header: netlink.Header{Type: unix.NFNL_SUBSYS_IPSET<<8 | cmd, Flags: flags}, Data: append([]byte{0, 0, 0, 0}, data...)}
+	rows, err := exchange(ctx, unix.NETLINK_NETFILTER, msg)
+	if err != nil || cmd != setHeader {
+		return err
+	}
+	return e.verifySet(rows)
+}
+
+func (e lanEndpoint) verifySet(rows []netlink.Message) error {
+	if len(rows) != 1 || len(rows[0].Data) < 4 {
+		return unix.EPROTO
+	}
+	d, err := netlink.NewAttributeDecoder(rows[0].Data[4:])
+	if err != nil {
+		return err
+	}
+	var name, typ string
+	var family, revision uint8
+	for d.Next() {
+		switch d.Type() {
+		case setNameAttr:
+			name = d.String()
+		case setTypeAttr:
+			typ = d.String()
+		case setRevision:
+			revision = d.Uint8()
+		case setFamily:
+			family = d.Uint8()
+		}
+	}
+	if d.Err() != nil || name != e.set || typ != setType || revision != 1 || family != familyID(e.target.Addr().Is6()) {
+		return conflict(ErrOwnerConflict, e.set)
+	}
+	return nil
+}
+
+func (p *ipSourceObjects) xtSets(ctx context.Context, cmd netlink.HeaderType) (int, error) {
+	count := 0
+	var result error
+	p.endpoints(func(e lanEndpoint) {
+		if result != nil {
+			return
+		}
+		err := e.setCommand(ctx, setHeader, netip.AddrPort{}, time.Time{})
+		switch {
+		case errors.Is(err, unix.ENOENT):
+			if cmd == setCreate {
+				result = e.setCommand(ctx, setCreate, netip.AddrPort{}, time.Time{})
+			}
+		case err != nil:
+			result = diagnostic(e.set, err)
+		default:
+			count++
+			if cmd == setDestroy {
+				result = e.setCommand(ctx, setDestroy, netip.AddrPort{}, time.Time{})
+			}
+		}
+	})
+	return count, result
+}

@@ -9,8 +9,8 @@ import (
 // Resources is a concrete allocation. MarkBit is a value, not a bit index.
 type Resources struct {
 	// UDPGuardTable names the separate inet table for late replies.
-	UDPGuardTable            string
-	Table, Priority, MarkBit uint32
+	UDPGuardTable                     string
+	Table, Priority, MarkBit, LANMark uint32
 }
 
 // Reservations excludes resources used by other applications, including
@@ -20,13 +20,9 @@ type Reservations struct {
 	MarkMask           uint32
 }
 
-func (c Config) resources() Resources {
-	return Resources{Table: c.Table, Priority: c.Priority, MarkBit: c.MarkBit}
-}
-
 // Resources returns the routing allocation and any UDP guard, even after Close.
 func (s *Dialer) Resources() Resources {
-	r := s.cfg.resources()
+	r := Resources{Table: s.cfg.Table, Priority: s.cfg.Priority, MarkBit: s.cfg.MarkBit, LANMark: s.cfg.LANMark}
 	if s.guarded.Load() {
 		r.UDPGuardTable = guardName
 	}
@@ -48,6 +44,7 @@ const (
 	ErrTableInUse       ReasonError = "table_in_use"
 	ErrPriorityInUse    ReasonError = "priority_in_use"
 	ErrTargetConflict   ReasonError = "target_conflict"
+	ErrReloadLimit      ReasonError = "firewall_reload_limit"
 	ErrOwnerConflict    ReasonError = "owner_conflict"
 	ErrCleanupRequired  ReasonError = "cleanup_required"
 	ErrCheckFailed      ReasonError = "check_failed"

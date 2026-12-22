@@ -57,7 +57,7 @@ func TestDialerRollback(t *testing.T) {
 		f := &returnFixture{fail: failure}
 		var persisted sourceJournal
 		cfg := fixtureConfig()
-		cfg.Forwarded = Forwarded{Interface: "lan0", TCP: cfg.DedicatedTCP}
+		cfg.Forwarded = []Forwarded{{Interface: "lan0", TCP: cfg.DedicatedTCP}}
 		r := returnObjects{driver: f, state: sourceJournal{Config: cfg}, save: func(j sourceJournal) error { persisted = j; return nil }}
 		if _, err := r.install(ctx); err == nil {
 			t.Fatal("injected failure passed")
@@ -300,11 +300,11 @@ func TestDialerLegacyReservations(t *testing.T) {
 
 func TestDialerInstallsOnlyPrivateObjects(t *testing.T) {
 	p := ipSourceObjects{cfg: Config{Table: 10001, Priority: 200, MarkBit: 4, DedicatedTCP: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:80")}}, token: "00000007000000000000000000000000"}
-	for _, verb := range []string{"add", "del"} {
-		wantRoute := []string{"-4", routeKind, verb, "local", "default", "dev", "lo", "table", "10001", "proto", "static", "metric", "7"}
-		wantRule := []string{"-4", "rule", verb, priorityField, "200", "fwmark", "0x4/0x4", "lookup", "10001", "protocol", "128"}
-		if !slices.Equal(p.ipArgs(returnRoute, verb), wantRoute) || !slices.Equal(p.ipArgs(returnRule, verb), wantRule) {
-			t.Fatal("routing reservation", verb)
+	for _, i := range []int{returnRoute, returnRule} {
+		add, e := p.routeMessage(i, "", true)
+		remove, err := p.routeMessage(i, "", false)
+		if e != nil || err != nil || !slices.Equal(add.Data, remove.Data) {
+			t.Fatal("different reservation and delete", e, err)
 		}
 	}
 	script := p.nftScript()
@@ -326,7 +326,7 @@ func TestDialerLostAcknowledgement(t *testing.T) {
 		f := &returnFixture{now: sourceObjects{fixtureOwned, object, ""}}
 		// The durable intent preceded creation of the rule. A crash
 		// between creation and readback left its result indeterminate.
-		r := returnObjects{driver: f, state: sourceJournal{Pending: returnRule + 1, Owned: sourceObjects{fixtureOwned, "", ""}}, save: func(sourceJournal) error { return nil }}
+		r := returnObjects{driver: f, state: sourceJournal{Pending: returnRule + 1, Owned: [returnNFT + 1]string{fixtureOwned, "", ""}}, save: func(sourceJournal) error { return nil }}
 		err := r.undo(ctx)
 		if object == fixtureOwned {
 			if err != nil || f.now != (sourceObjects{}) {

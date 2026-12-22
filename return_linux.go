@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -28,9 +27,11 @@ const claimName = "@sourcereturn"
 const commandTimeout = 4 * time.Second
 
 type linuxSourceHost struct {
-	mu sync.Mutex
+	mu      sync.Mutex
+	repairs [repairLimit]time.Time
 	returnObjects
-	forwarded  Forwarded
+	forwarded  []Forwarded
+	keys       map[lanKey]time.Time
 	routing    Resources // immutable while TCP dials run concurrently with UDP updates
 	files      journalFiles
 	dir        string
@@ -70,8 +71,7 @@ func open(ctx context.Context, cfg Config) (*Dialer, error) {
 	if cfg.InterfaceAddrs == nil {
 		cfg.InterfaceAddrs = SystemInterfaceAddrs
 	}
-	cfg.Forwarded.TCP = slices.Clone(cfg.Forwarded.TCP)
-	cfg.Forwarded.UDP = slices.Clone(cfg.Forwarded.UDP)
+	cfg.Forwarded = cloneLAN(cfg.Forwarded)
 	cfg.DedicatedTCP = slices.Clone(cfg.DedicatedTCP)
 	cfg.DedicatedUDP = slices.Clone(cfg.DedicatedUDP)
 	h, err := openSourceHost(ctx, cfg)
@@ -80,39 +80,16 @@ func open(ctx context.Context, cfg Config) (*Dialer, error) {
 	}
 	s := &Dialer{host: h, cfg: h.state.Config, live: make(map[*sourceConn]struct{}), done: make(chan struct{}),
 		scope: lifecycle.New(context.WithoutCancel(ctx), lifecycle.CancelOnError())}
-	s.udpTargets = s.cfg.DedicatedUDP
+
 	s.guarded.Store(h.state.Guard.Token != "")
-	if err = s.scope.Go("sourcereturn monitor", s.watch); err != nil {
+	notices := s.notifications()
+	if err = s.scope.Go("sourcereturn monitor", func(ctx context.Context) error { return s.watch(ctx, notices) }); err != nil {
 		s.scope.Close(err)
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
 		return nil, errors.Join(err, h.close(cleanup))
 	}
 	return s, nil
-}
-
-func (s *Dialer) watch(ctx context.Context) error {
-	tick := time.NewTicker(s.cfg.CheckInterval)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-tick.C:
-			restored, err := s.host.check(ctx)
-			if ctx.Err() != nil {
-				return nil
-			}
-			switch {
-			case err != nil:
-				s.withdraw(ctx, err)
-				slog.Error("sourcereturn stopped", "error", s.Err())
-				return nil
-			case restored:
-				slog.Warn("sourcereturn restored missing owned objects")
-			}
-		}
-	}
 }
 
 // A runtime conflict fences this reservation.
@@ -149,10 +126,12 @@ func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 	if err != nil {
 		return nil, &CheckError{Reason: ErrCleanupRequired, Object: "journal", Err: err}
 	}
+	c.Firewall = c.chooseFirewall(ctx)
 	report := evaluate(ctx, c, h.state, nil)
 	if err = report.result(); err != nil {
 		return nil, err
 	}
+	c.LANMark = report.Resources.LANMark
 	c.Table, c.Priority, c.MarkBit = report.Resources.Table, report.Resources.Priority, report.Resources.MarkBit
 	c.Reserved = Reservations{}
 	h.setState(sourceJournal{Config: c, Token: newToken(), Namespace: ns, Guard: h.state.Guard})
@@ -215,9 +194,16 @@ func recoverDir(ctx context.Context, stateDir string, remove bool) error {
 	return err
 }
 
+func (h *linuxSourceHost) plan() *ipSourceObjects {
+	return &ipSourceObjects{cfg: h.state.Config, token: h.state.Token, keys: h.keys}
+}
+
 func (h *linuxSourceHost) setState(j sourceJournal) {
 	h.state = j
-	h.driver = &ipSourceObjects{cfg: j.Config, token: j.Token}
+	if len(j.Config.Forwarded) > 0 && h.keys == nil {
+		h.keys = make(map[lanKey]time.Time)
+	}
+	h.driver = h.plan()
 }
 
 func (h *linuxSourceHost) check(ctx context.Context) (bool, error) {
@@ -229,15 +215,19 @@ func (h *linuxSourceHost) check(ctx context.Context) (bool, error) {
 	if h.state.Next != nil {
 		return false, ErrCleanupRequired
 	}
-	fixed, err := h.ensureGuard(ctx)
+	current, err := h.driver.inspect(ctx)
 	if err != nil {
 		return false, err
 	}
-	if err = h.checkExternal(ctx, true); err != nil {
+	if err = h.checkConfig(ctx, h.state.Config, true, nil); err != nil {
 		return false, err
 	}
-	repaired, err := h.install(ctx)
-	return repaired || fixed, err
+	for k, end := range h.keys {
+		if !end.IsZero() && time.Now().After(end) {
+			delete(h.keys, k)
+		}
+	}
+	return h.repair(ctx, current)
 }
 
 func (h *linuxSourceHost) cleanup(ctx context.Context) error {
@@ -260,11 +250,9 @@ func (h *linuxSourceHost) releaseObjects(ctx context.Context) error {
 	return h.returnObjects.release(ctx, func(verified bool) error {
 		// Legacy xtables can use the bit independently of our private
 		// identities. A conflict permits only a read for natural expiry.
-		conflicts := h.checkExternal(ctx, false)
-		for _, ap := range h.state.Config.DedicatedTCP {
-			if err := h.clearMarks(ctx, ap, verified && conflicts == nil); err != nil {
-				return errors.Join(err, conflicts)
-			}
+		conflicts := h.checkConfig(ctx, h.state.Config, false, nil)
+		if err := h.clearMarks(ctx, verified && conflicts == nil); err != nil {
+			return errors.Join(err, conflicts)
 		}
 		return nil
 	})
@@ -399,4 +387,13 @@ func (u *inventory) tableNames() error {
 		}
 	}
 	return nil
+}
+
+func cloneLAN(list []Forwarded) []Forwarded {
+	out := slices.Clone(list)
+	for i, f := range out {
+		out[i].TCP = slices.Clone(f.TCP)
+		out[i].UDP = slices.Clone(f.UDP)
+	}
+	return out
 }

@@ -255,7 +255,7 @@ func checkLAN(ctx context.Context, source netip.Addr, target netip.AddrPort, pro
 		return fail(err)
 	}
 	if source.IsValid() && r.MarkBit != 0 {
-		if err = lookupRoute(fd, source, target.Addr(), protocol, r.MarkBit, r.Table, index); err != nil {
+		if err = lookupRoute(fd, source, target.Addr(), protocol, r.socketMark(lan), r.Table, index); err != nil {
 			return fail(err)
 		}
 	}

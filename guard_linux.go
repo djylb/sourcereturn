@@ -100,7 +100,7 @@ func deleteTable(snapshot string) (string, error) {
 }
 
 func (j *sourceJournal) batch(now sourceInspection, next *udpChange) (string, error) {
-	if now.guard != "" && now.guard != j.Guard.Snapshot {
+	if now.guard != "" && now.guard != j.Guard.Snapshot && !flushedTable(j.Guard.Snapshot, now.guard) {
 		return "", guardConflict()
 	}
 	script, err := deleteTable(now.guard)
@@ -130,6 +130,13 @@ func (h *linuxSourceHost) updateNFT(ctx context.Context, now sourceInspection, n
 	script, err := h.state.batch(now, next)
 	if err != nil {
 		return err
+	}
+	if next.Live && len(h.keys) > 0 {
+		var elements strings.Builder
+		if err = h.plan().writeElements(ctx, h.keys, &elements); err != nil {
+			return err
+		}
+		script += elements.String()
 	}
 	j := h.state
 	j.Next = next
@@ -166,7 +173,7 @@ func (h *linuxSourceHost) resolveNFT(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	committed := next.Guard.owns(now.guard) || next.Guard.Token == "" && now.guard == ""
-	if !committed && now.guard != "" && now.guard != j.Guard.Snapshot {
+	if !committed && now.guard != "" && now.guard != j.Guard.Snapshot && !flushedTable(j.Guard.Snapshot, now.guard) {
 		return false, guardConflict()
 	}
 	if committed {

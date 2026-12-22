@@ -59,5 +59,5 @@ func (*Dialer) openUDP(_ context.Context, _ netip.AddrPort, _ []netip.AddrPort, 
 	return nil, errors.ErrUnsupported
 }
 
-func (*Dialer) setUDP(_ context.Context, _ []netip.AddrPort) error { return errors.ErrUnsupported }
-func removeUDPGuard(_ context.Context, _ string) error             { return errors.ErrUnsupported }
+func (*Dialer) setTargets(_ context.Context, _ Targets) error { return errors.ErrUnsupported }
+func removeUDPGuard(_ context.Context, _ string) error        { return errors.ErrUnsupported }

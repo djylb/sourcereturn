@@ -8,16 +8,12 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"slices"
 	"syscall"
 )
 
 func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target netip.AddrPort) (net.Conn, error) {
 	resources := h.routing
-	lan := ""
-	if slices.Contains(h.forwarded.TCP, target) {
-		lan = h.forwarded.Interface
-	}
+	lan, _ := (Config{Forwarded: h.forwarded}).lan(tcpProtocol, target)
 	if err := checkPath(ctx, source, target, tcpProtocol, resources, lan); err != nil {
 		return nil, err
 	}
@@ -27,7 +23,7 @@ func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target ne
 	}
 	d := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(source, 0)), Control: func(_, _ string, raw syscall.RawConn) error {
 		var sockErr error
-		err := raw.Control(func(fd uintptr) { sockErr = configureSocket(int(fd), source.Is6(), resources.MarkBit, lan) })
+		err := raw.Control(func(fd uintptr) { sockErr = configureSocket(int(fd), source.Is6(), resources.socketMark(lan), lan) })
 		return errors.Join(err, sockErr)
 	}}
 	return d.DialContext(ctx, network, target.String())
@@ -52,6 +48,9 @@ func configureSocket(fd int, v6 bool, bit uint32, lan string) error {
 	mark, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK)
 	if err != nil {
 		return err
+	}
+	if lan != "" {
+		mark = 0
 	}
 	if err = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK, mark|int(bit)); err != nil {
 		return fmt.Errorf("apply SO_MARK: %w", err)

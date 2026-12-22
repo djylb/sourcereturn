@@ -27,11 +27,7 @@ func TestChoiceAndProof(t *testing.T) {
 	}
 	u.firewall(Config{}, "ct mark set ct mark | 0x4", "nft", false)
 	u.firewall(Config{}, "-j CONNMARK --restore-mark --ctmask 8 --nfmask 16", "legacy", true)
-	mask, ok := flowMark("tcp 6 mark=32")
-	if !ok {
-		t.Fatal("missing conntrack mark")
-	}
-	u.useMask(mask, "conntrack")
+	u.useMask(32, "conntrack")
 	want := Resources{Table: 4, Priority: 3, MarkBit: 64}
 	got, err := u.choose(Config{}, Resources{})
 	if err != nil || got != want {
@@ -64,17 +60,15 @@ func TestDiagnosticReasons(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, line := range []string{"tcp 6", "mark=?", "mark=4294967296"} {
-		if _, ok := flowMark(line); ok {
-			t.Fatal("ambiguous flow", line)
-		}
+	if _, err := decodeFlow([]byte{0, 0, 0, 0, 1}); err == nil {
+		t.Fatal("truncated connection record")
 	}
 	c := systemConfig(filepath.Join(t.TempDir(), "absent"))
 	t.Setenv("PATH", t.TempDir())
 	c.InterfaceAddrs = func() ([]netip.Addr, error) { return nil, nil }
 	r, err := Preview(t.Context(), c)
 	var detail *CheckError
-	if !errors.Is(err, ErrToolMissing) || !errors.As(err, &detail) || detail.Object != "ip" || !errors.Is(r.Shared, ErrToolMissing) {
+	if !errors.Is(err, ErrToolMissing) || !errors.As(err, &detail) || detail.Object != nftTool || !errors.Is(r.Shared, ErrToolMissing) {
 		t.Fatal(r, err)
 	}
 	if _, err = os.Stat(c.StateDir); !errors.Is(err, fs.ErrNotExist) {

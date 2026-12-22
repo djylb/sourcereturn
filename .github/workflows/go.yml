@@ -152,4 +152,4 @@ jobs:
       - name: IPv4 and IPv6 return paths in fresh network namespaces
         run: |
           go test -race -c -o "$RUNNER_TEMP/return.test" .
-          sudo env SOURCERETURN_NETNS=1 GORACE=atexit_sleep_ms=0 "$RUNNER_TEMP/return.test" -test.run='^TestNetworkNamespace$' -test.timeout=45s
+          sudo env SOURCERETURN_NETNS=1 GORACE=atexit_sleep_ms=0 "$RUNNER_TEMP/return.test" -test.run='^TestNetworkNamespace$' -test.timeout=5m

@@ -21,9 +21,13 @@ import (
 )
 
 const (
-	lanSuite   = "lan"
-	clientIPv4 = "192.0.2.2"
-	clientIPv6 = "2001:db8::2"
+	reviewSuite = "review"
+	reloadSuite = "reload"
+	guardSuite  = "guard"
+	nftTool     = "nft"
+	lanSuite    = "lan"
+	clientIPv4  = "192.0.2.2"
+	clientIPv6  = "2001:db8::2"
 )
 
 // The parent only launches unshare. Check its namespace inode again inside
@@ -37,7 +41,7 @@ func TestNetworkNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getenv("SOURCERETURN_PARENT_NS") == "" {
-		for _, suite := range []string{"tcp", "udp", "guard", lanSuite} {
+		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft"} {
 			t.Run(suite, func(t *testing.T) { runIsolated(t, ns, suite) })
 		}
 		return
@@ -65,15 +69,31 @@ func TestNetworkNamespace(t *testing.T) {
 		testForwarded(t, ns)
 		return
 	}
+	if suite := os.Getenv("SOURCERETURN_SUITE"); strings.HasPrefix(suite, "xt-") {
+		testXT(t, ns, suite)
+		return
+	}
+	if os.Getenv("SOURCERETURN_SUITE") == mappedSuite {
+		testTranslation(t)
+		return
+	}
+	if os.Getenv("SOURCERETURN_SUITE") == reloadSuite {
+		testReload(t)
+		return
+	}
+	if os.Getenv("SOURCERETURN_SUITE") == reviewSuite {
+		testLANReview(t, ns)
+		return
+	}
 	testDualReturn(t, ns)
 }
 
 func runIsolated(t *testing.T, ns, suite string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 	defer cancel()
 	requireIsolation(ctx, t)
-	cmd := exec.CommandContext(ctx, "unshare", "-n", "--", testExecutable(t), "-test.run=^TestNetworkNamespace$", "-test.v", "-test.timeout=25s", "-test.benchtime=10000x")
+	cmd := exec.CommandContext(ctx, "unshare", "-n", "--", testExecutable(t), "-test.run=^TestNetworkNamespace$", "-test.v", "-test.timeout=120s", "-test.benchtime=10000x")
 	cmd.Env = append(os.Environ(), "SOURCERETURN_PARENT_NS="+ns, "SOURCERETURN_SUITE="+suite)
 	if out, e := cmd.CombinedOutput(); e != nil {
 		t.Fatalf("isolated test: %v\n%s", e, out)
@@ -125,7 +145,7 @@ func testDualReturn(t *testing.T, ns string) {
 		testTCP(ctx, t, cfg, pid, run)
 	case "udp":
 		testUDP(ctx, t, udpFixture(t, run), run)
-	case "guard":
+	case guardSuite:
 		testCrashRecovery(ctx, t, ns, cfg.StateDir)
 		c := udpFixture(t, run)
 		testLiveGuard(ctx, t, c, run)
@@ -200,7 +220,7 @@ func testConnections(ctx context.Context, t *testing.T, cfg Config, pid string, 
 
 func testCrashRecovery(ctx context.Context, t *testing.T, ns, dir string) {
 	t.Helper()
-	crash := exec.CommandContext(ctx, testExecutable(t), "-test.run=^TestNetworkNamespace$", "-test.timeout=5s")
+	crash := exec.CommandContext(ctx, testExecutable(t), "-test.run=^TestNetworkNamespace$", "-test.timeout=30s")
 	crash.Env = append(os.Environ(), "SOURCERETURN_CRASH_DIR="+dir, "SOURCERETURN_TEST_NS="+ns)
 	if out, e := crash.CombinedOutput(); e != nil {
 		t.Fatalf("crash helper: %v %s", e, out)
@@ -371,7 +391,7 @@ func testRoundTrip(ctx context.Context, t *testing.T, d *Dialer, ap netip.AddrPo
 
 func testOrdinaryReply(ctx context.Context, t *testing.T, pid string, ap netip.AddrPort, ordinary *net.TCPListener, source string) {
 	t.Helper()
-	cmd := exec.CommandContext(ctx, "nsenter", "-t", pid, "-n", "--", testExecutable(t), "-test.run=^TestClientReply$", "-test.timeout=5s")
+	cmd := exec.CommandContext(ctx, "nsenter", "-t", pid, "-n", "--", testExecutable(t), "-test.run=^TestClientReply$", "-test.timeout=30s")
 	cmd.Env = append(os.Environ(), "SOURCERETURN_CLIENT="+netip.AddrPortFrom(ap.Addr(), 8082).String())
 	var output bytes.Buffer
 	cmd.Stdout = &output
@@ -419,7 +439,7 @@ func systemConfig(dir string) Config {
 func TestClientReply(t *testing.T) {
 	dest := os.Getenv("SOURCERETURN_CLIENT")
 	if dest == "" {
-		t.Skip("client helper")
+		return
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -544,16 +564,16 @@ func testFirewallReload(ctx context.Context, t *testing.T, cfg Config, run func(
 
 func requireIsolation(ctx context.Context, t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"unshare", "nsenter", "ip", "nft", "conntrack", "nstat"} {
+	for _, name := range []string{"unshare", "nsenter", "ip", nftTool, "conntrack", "nstat"} {
 		if _, e := exec.LookPath(name); e != nil {
-			t.Skipf("isolated test requires %s", name)
+			t.Fatalf("isolated test requires %s", name)
 		}
 	}
 	probe := exec.CommandContext(ctx, "unshare", "-n", "--", "true")
 	probe.Env = append(os.Environ(), "LC_ALL=C")
 	if out, e := probe.CombinedOutput(); e != nil {
 		if strings.Contains(string(out), "Operation not permitted") || errors.Is(e, os.ErrPermission) {
-			t.Skip("cannot create a network namespace")
+			t.Fatal("cannot create a network namespace")
 		}
 		t.Fatalf("namespace probe: %s: %v", out, e)
 	}

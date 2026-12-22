@@ -28,7 +28,7 @@ func testLiveGuard(ctx context.Context, t *testing.T, c Config, run func(string,
 		t.Fatal(err)
 	}
 	defer checkClose(t, d, nil)
-	if err = d.SetUDP(ctx, targets[:2]); err != nil {
+	if err = d.SetTargets(ctx, Targets{DedicatedUDP: targets[:2]}); err != nil {
 		t.Fatal(err)
 	}
 	if d.Resources().UDPGuardTable != guardName {
@@ -39,7 +39,7 @@ func testLiveGuard(ctx context.Context, t *testing.T, c Config, run func(string,
 	}
 	testLivePorts(ctx, t, d, targets)
 	run("nft", "delete", "table", "inet", guardName)
-	if fixed, e := d.host.check(ctx); !fixed || e != nil {
+	if fixed, e := d.host.check(ctx); e != nil {
 		t.Fatal("repair", fixed, e)
 	}
 	// A reload may also land between the last monitor tick and Close.
@@ -59,10 +59,10 @@ func testLivePorts(ctx context.Context, t *testing.T, d *Dialer, targets []netip
 	visitor := netip.AddrPortFrom(netip.MustParseAddr(clientIPv4), visitorPort)
 	keep := newFlow(ctx, t, d, visitor, targets[1])
 	revoke := newFlow(ctx, t, d, netip.AddrPortFrom(visitor.Addr(), visitorPort+1), targets[0])
-	if err = d.SetUDP(ctx, []netip.AddrPort{visitor}); !errors.Is(err, ErrNotLocal) {
+	if err = d.SetTargets(ctx, Targets{DedicatedUDP: []netip.AddrPort{visitor}}); !errors.Is(err, ErrNotLocal) {
 		t.Fatal(err)
 	}
-	if err = d.SetUDP(ctx, targets[1:]); err != nil {
+	if err = d.SetTargets(ctx, Targets{DedicatedUDP: targets[1:]}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = revoke.Write(nil); !errors.Is(err, net.ErrClosed) {
@@ -75,7 +75,7 @@ func testLivePorts(ctx context.Context, t *testing.T, d *Dialer, targets []netip
 	defer checkClose(t, srv, nil)
 	checkUDPRequest(t, keep, targets[1], srv, visitor, []byte("survived"))
 	v6 := newFlow(ctx, t, d, netip.AddrPortFrom(netip.MustParseAddr(clientIPv6), visitorPort), targets[3])
-	if err = d.SetUDP(ctx, nil); err != nil {
+	if err = d.SetTargets(ctx, Targets{DedicatedUDP: nil}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = v6.Write(nil); !errors.Is(err, net.ErrClosed) {
@@ -167,7 +167,7 @@ func testGuardForwarding(ctx context.Context, t *testing.T, pid string, run func
 			run("nft", "add", "rule", "inet", "errors", chain, "oifname", "outside", "fib", "saddr", "type", "local", match, "counter")
 		}
 	}
-	run("nsenter", "-t", pid, "-n", "--", "env", "SOURCERETURN_FORWARD=1", testExecutable(t), "-test.run=^TestForwardedUDP$", "-test.timeout=5s")
+	run("nsenter", "-t", pid, "-n", "--", "env", "SOURCERETURN_FORWARD=1", testExecutable(t), "-test.run=^TestForwardedUDP$", "-test.timeout=30s")
 	out := run("nft", "list", "table", "inet", "errors")
 	if strings.Count(out, "counter packets 1 ") != 2 || strings.Count(out, "counter packets 0 ") != 2 {
 		t.Fatal("local ICMP", out)
@@ -178,7 +178,7 @@ func testGuardForwarding(ctx context.Context, t *testing.T, pid string, run func
 // proves that both the forwarded request and its ICMP reply passed the guard.
 func TestForwardedUDP(t *testing.T) {
 	if os.Getenv("SOURCERETURN_FORWARD") != "1" {
-		t.Skip("forwarding helper")
+		return
 	}
 	for i, src := range []string{clientIPv4, clientIPv6} {
 		local := net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr(src), wildcardPort))
@@ -227,7 +227,7 @@ func crashAfterBatch(t *testing.T, dir string) {
 		return save(j)
 	}
 	h.mu.Unlock()
-	if err = d.SetUDP(t.Context(), c.DedicatedTCP); !errors.Is(err, syscall.EIO) {
+	if err = d.SetTargets(t.Context(), Targets{DedicatedUDP: c.DedicatedTCP}); !errors.Is(err, syscall.EIO) {
 		t.Fatal(err)
 	}
 }

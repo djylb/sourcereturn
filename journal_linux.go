@@ -122,17 +122,17 @@ func (h *linuxSourceHost) loadJournal(b []byte) error {
 		return fmt.Errorf("%w: invalid UDP guard journal", ErrInvalid)
 	}
 	if j.Token == "" {
-		if !j.Preferred.valid() || j.Pending != 0 || j.Active || j.Owned != (sourceObjects{}) || (j.Namespace != "") != (j.Guard.Token != "") {
+		if !j.Preferred.valid() || j.Pending != 0 || j.Active || j.objects() != (sourceObjects{}) || (j.Namespace != "") != (j.Guard.Token != "") {
 			return fmt.Errorf("%w: invalid preference journal", ErrInvalid)
 		}
 		h.state = j
 		return nil
 	}
-	if !j.Config.resources().valid() || j.Config.StateDir != h.dir || j.Config.validateResources() != nil || !validToken(j.Token) || j.Pending < 0 || j.Pending > len(j.Owned) {
+	if !j.Config.resources().valid() || j.Config.StateDir != h.dir || j.Config.validateResources() != nil || !validToken(j.Token) || j.Pending < 0 || j.Pending > len(sourceObjects{}) {
 		return fmt.Errorf("%w: invalid owner journal", ErrInvalid)
 	}
 	h.setState(j)
-	for i, snapshot := range j.Owned {
+	for i, snapshot := range j.objects() {
 		if snapshot != "" && (!j.wants(i) || !h.driver.owns(i, snapshot)) {
 			return fmt.Errorf("%w: invalid owned object in journal", ErrInvalid)
 		}
@@ -248,7 +248,7 @@ func (j *sourceJournal) status() CleanupStatus {
 	if j.Next != nil {
 		status.Objects = append(status.Objects, guardName)
 	}
-	for i, s := range j.Owned {
+	for i, s := range j.objects() {
 		if s != "" || j.Pending == i+1 {
 			status.Objects = append(status.Objects, objectName(i))
 		}

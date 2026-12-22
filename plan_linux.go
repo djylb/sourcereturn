@@ -11,11 +11,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
-	destinationPriority = -180
-	sourcePriority      = 90
+	xorMarkOption       = "--xor-mark"
+	orMarkOption        = "--or-mark"
+	setWord             = "set"
+	ownerBase           = 128
+	destinationPriority = -199
+	sourcePriority      = -199
 	inputName           = "iifname"
 	outputName          = "oifname"
 	localName           = "local"
@@ -27,6 +32,7 @@ const (
 )
 
 type ipSourceObjects struct {
+	keys  map[lanKey]time.Time
 	cfg   Config
 	token string
 }
@@ -34,7 +40,6 @@ type ipSourceObjects struct {
 func (p *ipSourceObjects) name() string {
 	return "sourcereturn_" + strconv.FormatUint(uint64(p.cfg.Table), 10)
 }
-func markArg(c Config) string { return fmt.Sprintf("%#x/%#x", c.MarkBit, c.MarkBit) }
 
 type ipRecord map[string]json.RawMessage
 
@@ -145,7 +150,7 @@ func nftMarkMask(line string) uint32 {
 			continue
 		}
 		// In a masked write the right side is scanned as its own mark.
-		if i+4 < len(fields) && fields[i+1] == "set" && (fields[i+2] == "ct" || fields[i+2] == "meta") && fields[i+3] == markField {
+		if i+4 < len(fields) && fields[i+1] == setWord && (fields[i+2] == "ct" || fields[i+2] == "meta") && fields[i+3] == markField {
 			if i == 0 || fields[i-1] != fields[i+2] {
 				return math.MaxUint32
 			}
@@ -168,7 +173,7 @@ func markExpressionMask(fields []string, i int) uint32 {
 	if err != nil {
 		return math.MaxUint32
 	}
-	write := i > 1 && fields[i-2] == "set"
+	write := i > 1 && fields[i-2] == setWord
 	var used uint32
 	switch fields[i+1] {
 	case "|":
@@ -210,7 +215,7 @@ func (c Config) wants(i int) bool {
 		return true
 	}
 	v6 := isV6(i)
-	lan := hasFamily(c.Forwarded.TCP, v6) || hasFamily(c.Forwarded.UDP, v6)
+	lan := slices.ContainsFunc(c.Forwarded, func(f Forwarded) bool { return hasFamily(f.TCP, v6) || hasFamily(f.UDP, v6) })
 	if i == returnLAN || i == returnLAN6 {
 		return lan
 	}
@@ -230,37 +235,9 @@ func familyArg(v6 bool) string {
 
 func isV6(i int) bool { return i == returnRule6 || i == returnRoute6 || i == returnLAN6 }
 
-func (p *ipSourceObjects) ruleInterface(i int) string {
-	if i == returnLAN || i == returnLAN6 {
-		return p.cfg.Forwarded.Interface
-	}
-	if p.cfg.Forwarded.Interface != "" {
-		return "lo"
-	}
-	return ""
-}
-
-func (p *ipSourceObjects) ipArgs(i int, verb string) []string {
-	table := strconv.FormatUint(uint64(p.cfg.Table), 10)
-	family := familyArg(isV6(i))
-	if i != returnRoute && i != returnRoute6 {
-		// The bit is exclusive across protocols. A live UDP update must
-		// also route its ICMP errors without replacing an active TCP rule.
-		args := []string{family, "rule", verb, priorityField, strconv.FormatUint(uint64(p.cfg.Priority), 10), "fwmark", markArg(p.cfg), "lookup", table, "protocol", p.protocol()}
-		if name := p.ruleInterface(i); name != "" {
-			args = append(args, "iif", name)
-		}
-		return args
-	}
-	// Include an instance-specific metric in the kernel route and in its
-	// exact delete selector. Replacements with a different metric survive.
-	metric, _ := strconv.ParseUint(p.token[:8], 16, 32)
-	return []string{family, routeKind, verb, localName, "default", "dev", "lo", "table", table, "proto", "static", "metric", strconv.FormatUint(metric|1, 10)}
-}
-
-func (p *ipSourceObjects) protocol() string {
+func (p *ipSourceObjects) ownerProtocol() uint8 {
 	owner, _ := strconv.ParseUint(p.token[8:10], 16, 8)
-	return strconv.FormatUint(128+owner%128, 10)
+	return ownerBase + uint8(owner%ownerBase)
 }
 
 func nftFamily(t netip.AddrPort) string {
@@ -299,43 +276,24 @@ func (p *ipSourceObjects) chains(chain func(string, string), rule func(string)) 
 	p.nftRules(rule)
 	chain("protect", guardHook)
 	p.guards(rule)
-	f := p.cfg.Forwarded
-	if f.Interface == "" {
-		return
-	}
-	bit := p.cfg.MarkBit
-	// The socket lookup includes both endpoints, protocol and ingress device.
-	// It remains valid before the first UDP send and after conntrack expiry.
-	// Commit an identity NAT binding before conventional redirect and
-	// masquerade rules. An accept verdict would still run later chains.
-	for _, stage := range []struct{ name, hook, device, match, action string }{
-		{"receive", "type filter hook prerouting priority -190", inputName, "s", ""},
-		{"incoming", fmt.Sprintf("type nat hook prerouting priority %d", destinationPriority), inputName, "s", "dnat %s to %s daddr"},
-		{"outgoing", fmt.Sprintf("type nat hook output priority %d", destinationPriority), outputName, "d", "dnat %s to %s daddr"},
-		{"source", fmt.Sprintf("type nat hook postrouting priority %d", sourcePriority), outputName, "d", "snat %s to %s saddr"},
-	} {
-		chain(stage.name, stage.hook+"; policy accept;")
-		for _, g := range p.cfg.groups() {
-			if !g.lan {
-				continue
-			}
-			for _, ap := range g.targets {
-				family := nftFamily(ap)
-				match := fmt.Sprintf("%s %q %s %saddr %s %s %sport %d", stage.device, f.Interface, family, stage.match, ap.Addr(), g.protocol, stage.match, ap.Port())
-				if stage.action == "" {
-					rule(fmt.Sprintf("%s socket transparent 1 socket mark & %#x == %#x meta mark set meta mark | %#x", match, bit, bit, bit))
-				} else {
-					rule(fmt.Sprintf("%s meta mark & %#x == %#x %s", match, bit, bit, fmt.Sprintf(stage.action, family, family)))
-				}
-			}
+	p.lanRules(chain, rule)
+}
+
+func (p *ipSourceObjects) sets(yield func(string, string)) {
+	p.endpoints(func(e lanEndpoint) {
+		addr := "ipv4_addr"
+		if e.target.Addr().Is6() {
+			addr = "ipv6_addr"
 		}
-	}
+		yield(e.set, "type "+addr+" . inet_service; flags timeout;")
+	})
 }
 
 func (p *ipSourceObjects) nftScript() string {
 	name := p.name()
 	var b strings.Builder
 	fmt.Fprintf(&b, "create table inet %s { comment %q; }\n", name, p.token)
+	p.sets(func(set, body string) { fmt.Fprintf(&b, "add set inet %s %s { %s }\n", name, set, body) })
 	var current string
 	p.chains(func(chain, hook string) {
 		current = chain
@@ -351,8 +309,23 @@ func (p *ipSourceObjects) owns(i int, snapshot string) bool {
 		return false
 	}
 	if i == returnNFT {
+		if p.cfg.Firewall != "" {
+			return snapshot == p.xtSnapshot()
+		}
 		return p.ownsNFT(snapshot)
 	}
+	names := p.interfaces(i)
+	for line := range strings.Lines(snapshot) {
+		found := slices.IndexFunc(names, func(name string) bool { return p.ownsRow(i, line, name) })
+		if found < 0 {
+			return false
+		}
+		names = slices.Delete(names, found, found+1)
+	}
+	return len(names) == 0
+}
+
+func (p *ipSourceObjects) ownsRow(i int, snapshot, name string) bool {
 	if !strings.HasPrefix(snapshot, familyArg(isV6(i))) {
 		return false
 	}
@@ -382,22 +355,37 @@ func (p *ipSourceObjects) owns(i int, snapshot string) bool {
 			dstOK && r.named("protocol", "static", "4") &&
 			scopeOK
 	}
-	if name := p.ruleInterface(i); name != "" {
+	return p.ownsRule(i, r, name)
+}
+
+func (p *ipSourceObjects) ownsRule(i int, r ipRecord, name string) bool {
+	if name != "" {
 		if r.field("iif") != name {
 			return false
 		}
 		delete(r, "iif")
 	}
 	mark, e := r.number("fwmark")
-	if e != nil || mark != p.cfg.MarkBit {
+	want := p.cfg.MarkBit
+	if i >= returnLAN {
+		want = p.cfg.lanMark()
+	}
+	if e != nil || mark != want {
 		return false
 	}
-	mask, e := r.number("fwmask")
-	if e != nil || mask != p.cfg.MarkBit {
-		return false
+	if i == returnLAN || i == returnLAN6 {
+		if r["fwmask"] != nil {
+			return false
+		}
+	} else {
+		mask, maskErr := r.number("fwmask")
+		if maskErr != nil || mask != p.cfg.MarkBit {
+			return false
+		}
+		delete(r, "fwmask")
 	}
 	priority, e := r.number(priorityField)
-	return len(r) == 5 && e == nil && priority == p.cfg.Priority && r.field("src") == allSources && r.field("protocol") == p.protocol()
+	return len(r) == 4 && e == nil && priority == p.cfg.Priority && r.field("src") == allSources && r.field("protocol") == strconv.Itoa(int(p.ownerProtocol()))
 }
 
 func nftHandles(snapshot string) bool {
@@ -405,7 +393,7 @@ func nftHandles(snapshot string) bool {
 		switch fields := strings.Fields(line); {
 		case len(fields) == 0:
 			continue
-		case fields[0] == "table" || fields[0] == "chain" || fields[0] == "ct" || fields[0] == inputName || fields[0] == outputName || fields[0] == "meta" || fields[0] == "icmp" || fields[0] == "icmpv6":
+		case fields[0] == setWord || fields[0] == "table" || fields[0] == "chain" || fields[0] == "ct" || fields[0] == "ip" || fields[0] == "ip6" || fields[0] == inputName || fields[0] == outputName || fields[0] == "meta" || fields[0] == "icmp" || fields[0] == "icmpv6":
 			if _, err := nftHandle(line); err != nil {
 				return false
 			}
@@ -419,6 +407,7 @@ func (p *ipSourceObjects) ownsNFT(snapshot string) bool {
 	}
 	var want strings.Builder
 	fmt.Fprintf(&want, "table inet %s {\ncomment %q\n", p.name(), p.token)
+	p.sets(func(set, body string) { fmt.Fprintf(&want, "set %s { %s }\n", set, strings.ReplaceAll(body, ";", "")) })
 	p.chains(func(name, hook string) {
 		if name != "reply" {
 			want.WriteString("}\n")
@@ -439,12 +428,15 @@ func nftHandle(line string) (uint64, error) {
 }
 
 func normalizeNFT(s string) string {
+	s = strings.ReplaceAll(s, "mark 0x80000000/1 ", "mark & 0x80000000 == 0x80000000 ")
 	var out strings.Builder
 	for line := range strings.Lines(s) {
 		line, _, _ = strings.Cut(line, "# handle ")
 		previous := ""
 		for token := range strings.FieldsSeq(line) {
 			switch {
+			case previous == "status" && token == "dnat":
+				token = "32"
 			case token == "==":
 				// Equality is implicit in nft's compact rule syntax.
 				continue
@@ -532,7 +524,7 @@ func legacyMarkMask(line string) uint32 {
 		case "--restore-mark", "--save-mark":
 			used |= transferMask(fields[i+1:])
 			marks = false
-		case markOption, "--set-mark", "--set-xmark", "--tproxy-mark", "--and-mark", "--or-mark", "--xor-mark":
+		case markOption, "--set-mark", "--set-xmark", "--tproxy-mark", "--and-mark", orMarkOption, xorMarkOption:
 			if i+1 >= len(fields) {
 				return math.MaxUint32
 			}
@@ -546,7 +538,7 @@ func legacyMarkMask(line string) uint32 {
 			switch arg {
 			case "--and-mark":
 				mask = ^mask
-			case "--or-mark", "--xor-mark":
+			case orMarkOption, xorMarkOption:
 			default:
 				if !qualified {
 					return math.MaxUint32

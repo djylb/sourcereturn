@@ -6,40 +6,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
-
-func ipRecords(ctx context.Context, family string, args ...string) ([]ipRecord, error) {
-	raw, err := returnCommand(ctx, "", "ip", append([]string{"-j", "-N", family}, args...)...)
-	if err != nil {
-		return nil, err
-	}
-	var rec []ipRecord
-	if err = json.Unmarshal([]byte(raw), &rec); err != nil {
-		return nil, err
-	}
-	if rec == nil {
-		return nil, fmt.Errorf("%w: expected routing record array", ErrInvalid)
-	}
-	return rec, nil
-}
 
 // Snapshot each private identity in both families, including unexpected
 // extra rules/routes. Such a snapshot cannot match the recorded owner.
 func (p *ipSourceObjects) inspect(ctx context.Context) (sourceInspection, error) {
 	now := sourceInspection{used: newInventory(p.cfg.Reserved)}
+	now.used.lanOnly = p.cfg.lanOnly()
 	for _, fam := range []string{"-4", "-6"} {
-		for i, kind := range []string{routeKind, "rule"} {
-			args := []string{kind, "show"}
-			if i == returnRoute {
-				args = append(args, "table", "all")
-			} else {
-				// Rule protocol is the kernel's owner tag. Some iproute2
-				// versions omit it from the ordinary rule listing.
-				args = []string{"-details", kind, "show"}
-			}
-			rows, err := ipRecords(ctx, fam, args...)
+		for _, i := range []int{returnRoute, returnRule} {
+			rows, err := ipRecords(ctx, fam, i)
 			if err != nil {
 				return now, err
 			}
@@ -57,7 +36,7 @@ func (p *ipSourceObjects) inspect(ctx context.Context) (sourceInspection, error)
 		_, now.conflict = now.used.choose(p.cfg, Resources{})
 		for i, kind := range []int{returnRoute, returnRoute6} {
 			if p.cfg.wants(kind) && now.conflict == nil {
-				now.conflict = now.used.familyError(i)
+				now.conflict = now.used.localError(i)
 			}
 		}
 	}
@@ -103,7 +82,7 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 			return e
 		}
 		index := i + family*returnRoute6
-		if i == returnRule && p.cfg.Forwarded.Interface != "" && row.field("iif") == p.cfg.Forwarded.Interface {
+		if i == returnRule && slices.Contains(p.interfaces(returnLAN+family), row.field("iif")) {
 			index = returnLAN + family
 		}
 		now.objects[index] += fam + string(b) + "\n"
@@ -125,9 +104,12 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 }
 
 func (p *ipSourceObjects) inspectNFT(ctx context.Context, now *sourceInspection) error {
+	if p.cfg.Firewall != "" {
+		return p.xtAction(ctx, "", now)
+	}
 	// -s omits dynamic counters and -a includes kernel handles so a
 	// delete/recreate with identical rule text is still distinguishable.
-	raw, err := returnCommand(ctx, "", "nft", "-a", "-s", "-n", "list", "ruleset")
+	raw, err := returnCommand(ctx, "", "nft", "-a", "-s", "-t", "-n", "list", "ruleset")
 	if err != nil {
 		return err
 	}
@@ -137,15 +119,25 @@ func (p *ipSourceObjects) inspectNFT(ctx context.Context, now *sourceInspection)
 
 func (p *ipSourceObjects) add(ctx context.Context, i int) error {
 	if i == returnNFT {
-		_, err := returnCommand(ctx, p.nftScript(), "nft", "-f", "-")
+		if p.cfg.Firewall != "" {
+			return p.xtAction(ctx, xtAdd, nil)
+		}
+		var batch strings.Builder
+		batch.WriteString(p.nftScript())
+		if err := p.writeElements(ctx, p.keys, &batch); err != nil {
+			return err
+		}
+		_, err := returnCommand(ctx, batch.String(), "nft", "-f", "-")
 		return err
 	}
-	_, err := returnCommand(ctx, "", "ip", p.ipArgs(i, "add")...)
-	return err
+	return p.changeRouting(ctx, i, true, "")
 }
 
 func (p *ipSourceObjects) remove(ctx context.Context, i int, snapshot string) error {
 	if i == returnNFT {
+		if p.cfg.Firewall != "" {
+			return p.xtAction(ctx, xtDelete, nil)
+		}
 		head, _, _ := strings.Cut(snapshot, "\n")
 		v, err := nftHandle(head)
 		if err != nil {
@@ -154,6 +146,5 @@ func (p *ipSourceObjects) remove(ctx context.Context, i int, snapshot string) er
 		_, err = returnCommand(ctx, "", "nft", "delete", "table", "inet", "handle", strconv.FormatUint(v, 10))
 		return err
 	}
-	_, err := returnCommand(ctx, "", "ip", p.ipArgs(i, "del")...)
-	return err
+	return p.changeRouting(ctx, i, false, snapshot)
 }

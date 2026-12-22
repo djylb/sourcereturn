@@ -4,148 +4,185 @@ package sourcereturn
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
-	"strconv"
-	"strings"
+
+	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
 )
 
-// Select by the original dedicated endpoint and owned mark, then clear
-// just our bit, qualified by the observed connection ID and its full tuple.
-func (h *linuxSourceHost) clearMarks(ctx context.Context, target netip.AddrPort, verified bool) error {
-	family := ipv4Name
-	if target.Addr().Is6() {
-		family = ipv6Name
+// nfnetlink_conntrack.h. Keep the original nested tuple verbatim for
+// the update. No lookup or update ever creates a connection.
+const (
+	nfHeaderSize = 4
+	ctUpdate     = unix.NFNL_SUBSYS_CTNETLINK << 8
+	ctList       = ctUpdate + 1
+	ctOriginal   = 1
+	ctMark       = 8
+	ctID         = 12
+	ctZone       = 18
+	ctMask       = 21
+	tupleIP      = 1
+	tupleProto   = 2
+	tupleZone    = 3
+	ipDest4      = 2
+	ipDest6      = 4
+	protoPort    = 3
+)
+
+type trackedFlow struct {
+	tuple                 []byte
+	target                netip.AddrPort
+	mark, id              uint32
+	tcp, otherZone, hasID bool
+}
+
+func (f *trackedFlow) decodeTuple(d *netlink.AttributeDecoder) error {
+	var addr netip.Addr
+	var port uint16
+	for d.Next() {
+		switch d.Type() {
+		case tupleIP:
+			d.Nested(func(ip *netlink.AttributeDecoder) error {
+				for ip.Next() {
+					if ip.Type() == ipDest4 || ip.Type() == ipDest6 {
+						addr, _ = netip.AddrFromSlice(ip.Bytes())
+					}
+				}
+				return ip.Err()
+			})
+		case tupleProto:
+			d.Nested(func(proto *netlink.AttributeDecoder) error {
+				proto.ByteOrder = binary.BigEndian
+				for proto.Next() {
+					switch proto.Type() {
+					case 1:
+						f.tcp = proto.Uint8() == unix.IPPROTO_TCP
+					case protoPort:
+						port = proto.Uint16()
+					}
+				}
+				return proto.Err()
+			})
+		case tupleZone:
+			f.otherZone = f.otherZone || d.Uint16() != 0
+		}
 	}
-	args := []string{"-f", family, "-p", tcpProtocol, "--orig-dst", target.Addr().String(), "--dport", strconv.Itoa(int(target.Port()))}
-	list := append([]string{"-L", "-o", "id", "--zone", "0", markOption, markArg(h.state.Config)}, args...)
-	out, err := returnCommand(ctx, "", "conntrack", list...)
+	f.target = netip.AddrPortFrom(addr, port)
+	return d.Err()
+}
+
+func decodeFlow(b []byte) (trackedFlow, error) {
+	var f trackedFlow
+	if len(b) < nfHeaderSize {
+		return f, unix.EPROTO
+	}
+	d, err := netlink.NewAttributeDecoder(b[nfHeaderSize:])
 	if err != nil {
-		return err
+		return f, err
 	}
-	if strings.TrimSpace(out) == "" {
-		return nil
-	}
-	if !verified {
-		return fmt.Errorf("%w: ownership changed; retaining tracked marks and pending cleanup", ErrConflict)
-	}
-	for line := range strings.Lines(out) {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		fields, selectErr := conntrackSelector(line, target)
-		if selectErr != nil {
-			return selectErr
-		}
-		selector := append(slices.Clone(args), fields...)
-		update := append([]string{"-U", markOption, fmt.Sprintf("0/%#x", h.state.Config.MarkBit)}, selector...)
-		if _, err = returnCommand(ctx, "", "conntrack", update...); err != nil {
-			// Expiry between the list and update also completes the cleanup.
-			left, e := returnCommand(ctx, "", "conntrack", append([]string{"-L", markOption, markArg(h.state.Config)}, selector...)...)
-			if e != nil || strings.TrimSpace(left) != "" {
-				return errors.Join(err, e)
-			}
+	d.ByteOrder = binary.BigEndian
+	for d.Next() {
+		switch d.Type() {
+		case ctOriginal:
+			f.tuple = d.Bytes()
+			d.Nested(f.decodeTuple)
+		case ctMark:
+			f.mark = d.Uint32()
+		case ctID:
+			f.id, f.hasID = d.Uint32(), true
+		case ctZone:
+			f.otherZone = f.otherZone || d.Uint16() != 0
 		}
 	}
-	out, err = returnCommand(ctx, "", "conntrack", list...)
+	if len(f.tuple) == 0 || f.tcp && !f.target.IsValid() {
+		return f, unix.EPROTO
+	}
+	return f, d.Err()
+}
+
+func visitTracked(ctx context.Context, v6 bool, visit func(trackedFlow) error) error {
+	m := netlink.Message{Header: netlink.Header{Type: ctList, Flags: netlink.Request | netlink.Dump}, Data: []byte{familyID(v6), 0, 0, 0}}
+	rows, err := exchange(ctx, unix.NETLINK_NETFILTER, m)
 	if err != nil {
-		return err
+		return diagnostic("connection tracking", err)
 	}
-	if strings.TrimSpace(out) != "" {
-		return fmt.Errorf("%w: tracked marks remain after cleanup", ErrConflict)
+	for _, row := range rows {
+		f, e := decodeFlow(row.Data)
+		if e != nil {
+			return e
+		}
+		if e = visit(f); e != nil {
+			return e
+		}
 	}
 	return nil
 }
 
-func conntrackSelector(line string, target netip.AddrPort) ([]string, error) {
-	var id, src, sport string
-	for field := range strings.FieldsSeq(line) {
-		k, v, _ := strings.Cut(field, "=")
-		switch {
-		case k == "id":
-			id = v
-		case k == "src" && src == "":
-			src = v
-		case k == "sport" && sport == "":
-			sport = v
-		}
+func (f *trackedFlow) clear(ctx context.Context, bit uint32) error {
+	if !f.hasID {
+		return unix.EPROTO
 	}
-	if _, e := strconv.ParseUint(id, 10, 32); e != nil {
-		return nil, fmt.Errorf("%w: conntrack omitted valid ID", ErrInvalid)
+	a := netlink.NewAttributeEncoder()
+	a.ByteOrder = binary.BigEndian
+	a.Bytes(ctOriginal|unix.NLA_F_NESTED, f.tuple)
+	a.Uint32(ctID, f.id)
+	a.Uint32(ctMark, 0)
+	a.Uint32(ctMask, bit)
+	b, err := a.Encode()
+	if err != nil {
+		return err
 	}
-	if ip, e := netip.ParseAddr(src); e != nil || ip.BitLen() != target.Addr().BitLen() {
-		return nil, fmt.Errorf("%w: conntrack omitted original source", ErrInvalid)
+	m := netlink.Message{Header: netlink.Header{Type: ctUpdate, Flags: netlink.Request | netlink.Acknowledge}, Data: append([]byte{familyID(f.target.Addr().Is6()), 0, 0, 0}, b...)}
+	_, err = exchange(ctx, unix.NETLINK_NETFILTER, m)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
 	}
-	if _, e := strconv.ParseUint(sport, 10, 16); e != nil {
-		return nil, fmt.Errorf("%w: conntrack omitted original TCP source port", ErrInvalid)
-	}
-
-	// conntrack declares --id with an optional argument. Keep the value in
-	// the same argv element so the utility applies the observed ID.
-	return []string{"--id=" + id, "--orig-src", src, "--sport", sport}, nil
+	return err
 }
 
-// A marked flow is expected only after admission, in the default zone,
-// with TCP and the original destination of a dedicated listener.
-func (u *inventory) tracked(ctx context.Context, c Config, active bool) error {
-	for _, family := range []string{ipv4Name, ipv6Name} {
-		args := []string{"-L", "-f", family}
-		if active {
-			args = append(args, markOption, markArg(c))
+func (h *linuxSourceHost) clearMarks(ctx context.Context, verified bool) error {
+	c := h.state.Config
+	for _, v6 := range []bool{false, true} {
+		if !hasFamily(c.DedicatedTCP, v6) {
+			continue
 		}
-		out, err := returnCommand(ctx, "", "conntrack", args...)
+		for _, write := range []bool{true, false} {
+			err := visitTracked(ctx, v6, func(f trackedFlow) error {
+				if !f.owned(c) || f.mark&c.MarkBit == 0 {
+					return nil
+				}
+				if !verified || !write {
+					return fmt.Errorf("%w: retaining tracked marks and pending cleanup", ErrConflict)
+				}
+				return f.clear(ctx, c.MarkBit)
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (f *trackedFlow) owned(c Config) bool {
+	return f.tcp && !f.otherZone && slices.Contains(c.DedicatedTCP, f.target)
+}
+
+func (u *inventory) tracked(ctx context.Context, c Config, active bool) error {
+	for _, v6 := range []bool{false, true} {
+		err := visitTracked(ctx, v6, func(f trackedFlow) error {
+			if f.mark != 0 && (!active || !f.owned(c)) {
+				u.useMask(f.mark, fmt.Sprintf("conntrack %s mark %#x", familyArg(v6), f.mark))
+			}
+			return nil
+		})
 		if err != nil {
 			return err
 		}
-		for line := range strings.Lines(out) {
-			if strings.TrimSpace(line) == "" || active && c.ownsFlow(line) {
-				continue
-			}
-			mark, ok := flowMark(line)
-			if !ok {
-				return conflict(ErrMarkInUse, "unreadable conntrack mark ("+family+")")
-			}
-			if mark != 0 {
-				u.useMask(mark, fmt.Sprintf("conntrack %s mark %#x", family, mark))
-			}
-		}
 	}
 	return nil
-}
-
-func flowMark(line string) (uint32, bool) {
-	for field := range strings.FieldsSeq(line) {
-		if raw, ok := strings.CutPrefix(field, "mark="); ok {
-			value, err := strconv.ParseUint(raw, 0, 32)
-			return uint32(value), err == nil
-		}
-	}
-	return 0, false
-}
-
-func (c Config) ownsFlow(line string) bool {
-	fields := strings.Fields(line)
-	if len(fields) == 0 || fields[0] != tcpProtocol {
-		return false
-	}
-	var dst, port string
-	for _, f := range fields {
-		key, value, _ := strings.Cut(f, "=")
-		switch {
-		case key == "dst" && dst == "":
-			dst = value
-		case key == "dport" && port == "":
-			port = value
-		case (key == "zone" || key == "zone-orig" || key == "zone-reply") && value != "0":
-			return false
-		}
-	}
-	addr, err := netip.ParseAddr(dst)
-	if err != nil {
-		return false
-	}
-	n, err := strconv.ParseUint(port, 10, 16)
-	return err == nil && slices.Contains(c.DedicatedTCP, netip.AddrPortFrom(addr, uint16(n)))
 }

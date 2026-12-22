@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,9 @@ import (
 )
 
 const (
+	legacySuffix   = "-legacy"
+	compatSuffix   = "-nft"
+	defaultSuffix  = "default"
 	tcpProtocol    = "tcp"
 	udpProtocol    = "udp"
 	mainPriority   = 32766
@@ -55,7 +59,7 @@ type Forwarded struct {
 // from ordinary DNAT, including after translation.
 type Config struct {
 	// Forwarded endpoints share the dialer but require no dedicated port.
-	Forwarded Forwarded
+	Forwarded []Forwarded
 	// DedicatedTCP lists the local addresses and ports for DialContext.
 	DedicatedTCP []netip.AddrPort
 	// DedicatedUDP reserves each listed port on all local addresses of
@@ -81,6 +85,11 @@ type Config struct {
 	Priority uint32
 	// MarkBit is one packet and conntrack mark bit: a nonzero power of two.
 	MarkBit uint32
+	// LANMark is the separate socket mark for a mixed local and LAN plan.
+	// Zero selects a free bit automatically.
+	LANMark uint32
+	// Firewall records the selected packet filter for recovery. Leave empty for automatic selection.
+	Firewall string
 }
 
 // Validate checks the configuration without inspecting the host or calling
@@ -89,8 +98,11 @@ func (c Config) Validate() error {
 	if c.AllowSource == nil {
 		return fmt.Errorf("%w: a source authorization policy is required", ErrInvalid)
 	}
-	if len(c.DedicatedTCP) == 0 && len(c.DedicatedUDP) == 0 && c.Forwarded.Interface == "" {
+	if len(c.DedicatedTCP) == 0 && len(c.DedicatedUDP) == 0 && len(c.Forwarded) == 0 {
 		return fmt.Errorf("%w: endpoints are required", ErrInvalid)
+	}
+	if c.LANMark != 0 && (c.lanOnly() || len(c.Forwarded) == 0) {
+		return ErrInvalid
 	}
 	return c.validateResources()
 }
@@ -98,6 +110,9 @@ func (c Config) Validate() error {
 func reservedTable(id uint32) bool { return id >= 252 && id <= 255 }
 
 func (c Config) validateResources() error {
+	if c.Firewall != "" && (!c.lanOnly() || c.Firewall != legacySuffix && c.Firewall != compatSuffix && c.Firewall != defaultSuffix) {
+		return ErrInvalid
+	}
 	if c.CheckInterval < 0 {
 		return fmt.Errorf("%w: negative check interval", ErrInvalid)
 	}
@@ -107,41 +122,53 @@ func (c Config) validateResources() error {
 	if reservedTable(c.Table) || c.Priority >= mainPriority {
 		return fmt.Errorf("%w: a private routing table and priority before main are required", ErrInvalid)
 	}
-	if c.MarkBit&(c.MarkBit-1) != 0 {
+	if c.MarkBit&(c.MarkBit-1) != 0 || c.LANMark&(c.LANMark-1) != 0 || c.LANMark&c.MarkBit != 0 {
 		return fmt.Errorf("%w: reserve exactly one mark bit", ErrInvalid)
 	}
-	if err := validateTargets(tcpProtocol, c.DedicatedTCP); err != nil {
-		return err
-	}
-	if err := validateTargets(udpProtocol, c.DedicatedUDP); err != nil {
-		return err
-	}
-	f := c.Forwarded
-	if (f.Interface == "") != (len(f.TCP) == 0 && len(f.UDP) == 0) || f.Interface == "lo" || len(f.Interface) > 15 {
-		return fmt.Errorf("%w: forwarded endpoints require a LAN interface", ErrInvalid)
-	}
-	// The interface is also used in quoted firewall expressions.
-	for _, b := range f.Interface {
-		switch {
-		case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9', b == '-', b == '_', b == '.':
-		default:
-			return fmt.Errorf("%w: invalid LAN interface", ErrInvalid)
+	return c.validateLists()
+}
+
+func (c Config) validateLists() error {
+	tcp, udp := slices.Clone(c.DedicatedTCP), slices.Clone(c.DedicatedUDP)
+	seen := make(map[string]bool)
+	for _, f := range c.Forwarded {
+		if seen[f.Interface] || f.Interface == "" || len(f.TCP)+len(f.UDP) == 0 || f.Interface == "lo" || len(f.Interface) > 15 {
+			return fmt.Errorf("%w: invalid or duplicate LAN", ErrInvalid)
 		}
-	}
-	if err := validateTargets(tcpProtocol, f.TCP); err != nil {
-		return err
-	}
-	if err := validateTargets(udpProtocol, f.UDP); err != nil {
-		return err
-	}
-	for _, group := range []struct{ local, lan []netip.AddrPort }{{c.DedicatedTCP, f.TCP}, {c.DedicatedUDP, f.UDP}} {
-		for _, ap := range group.lan {
-			if ap.Addr().IsLoopback() || slices.Contains(group.local, ap) {
-				return fmt.Errorf("%w: invalid forwarded endpoint %s", ErrInvalid, ap)
+		seen[f.Interface] = true
+		for _, b := range f.Interface {
+			if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.", b) {
+				return fmt.Errorf("%w: invalid LAN interface", ErrInvalid)
 			}
 		}
+		for _, group := range [][]netip.AddrPort{f.TCP, f.UDP} {
+			for _, ap := range group {
+				if ap.Addr().IsLoopback() {
+					return fmt.Errorf("%w: forwarded loopback", ErrInvalid)
+				}
+			}
+		}
+		tcp = append(tcp, f.TCP...)
+		udp = append(udp, f.UDP...)
 	}
-	return nil
+	return errors.Join(validateTargets(tcpProtocol, tcp), validateTargets(udpProtocol, udp))
+}
+
+func (c Config) lanOnly() bool {
+	return len(c.Forwarded) > 0 && len(c.DedicatedTCP) == 0 && len(c.DedicatedUDP) == 0
+}
+
+func (c Config) lan(proto string, target netip.AddrPort) (string, []netip.AddrPort) {
+	for _, f := range c.Forwarded {
+		list := f.TCP
+		if proto == udpProtocol {
+			list = f.UDP
+		}
+		if slices.Contains(list, target) {
+			return f.Interface, list
+		}
+	}
+	return "", nil
 }
 
 func validateTargets(protocol string, targets []netip.AddrPort) error {
@@ -165,8 +192,8 @@ type sourceHost interface {
 // Dialer owns the host claim, reverse routing and all dial sockets. Its methods
 // are safe for concurrent use. Use Open to obtain a live dialer and keep its pointer.
 type Dialer struct {
-	udpTargets []netip.AddrPort
-	udpMu      sync.RWMutex
+	failed     map[endpoint]bool
+	targetsMu  sync.RWMutex
 	guarded    atomic.Bool
 	cleanupErr error
 	fault      error
@@ -184,16 +211,27 @@ type Dialer struct {
 
 type sourceConn struct {
 	net.Conn
-	owner *Dialer
-	udp   []netip.AddrPort
+	owner    *Dialer
+	endpoint endpoint
+	lan      string
+	udp      []netip.AddrPort
+	retire   func() error
+	once     sync.Once
+	err      error
 }
 
 func (c *sourceConn) Close() error {
-	err := c.Conn.Close()
-	c.owner.mu.Lock()
-	delete(c.owner.live, c)
-	c.owner.mu.Unlock()
-	return err
+	c.once.Do(func() {
+		if c.retire != nil {
+			c.err = c.retire()
+		} else {
+			c.err = c.Conn.Close()
+		}
+		c.owner.mu.Lock()
+		delete(c.owner.live, c)
+		c.owner.mu.Unlock()
+	})
+	return c.err
 }
 
 func (c *sourceConn) CloseWrite() error {
@@ -258,8 +296,18 @@ func (s *Dialer) DialContext(ctx context.Context, source netip.Addr, target neti
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := s.cfg.admit(source, s.cfg.DedicatedTCP, s.cfg.Forwarded.TCP, []netip.AddrPort{target}); err != nil {
+	s.targetsMu.RLock()
+	defer s.targetsMu.RUnlock()
+	return s.dialTCP(ctx, source, target, false)
+}
+
+func (s *Dialer) dialTCP(ctx context.Context, source netip.Addr, target netip.AddrPort, probe bool) (net.Conn, error) {
+	lan, forwarded := s.cfg.lan(tcpProtocol, target)
+	if _, err := s.cfg.admit(source, s.cfg.DedicatedTCP, forwarded, []netip.AddrPort{target}); err != nil {
 		return nil, err
+	}
+	if !probe && s.failedCheck(tcpProtocol, target) {
+		return nil, ErrNoReply
 	}
 	// Either caller cancellation or shutdown interrupts a pending dial.
 	dctx, cancel := context.WithCancel(ctx)
@@ -269,7 +317,7 @@ func (s *Dialer) DialContext(ctx context.Context, source netip.Addr, target neti
 	if err != nil {
 		return nil, err
 	}
-	tracked, err := s.track(c, nil)
+	tracked, err := s.trackLAN(ctx, c, nil, lan, tcpProtocol, target)
 	if err != nil {
 		return nil, err
 	}
@@ -286,18 +334,6 @@ func (s *Dialer) begin() error {
 	s.pending.Add(1)
 	s.mu.Unlock()
 	return nil
-}
-
-func (s *Dialer) track(c net.Conn, udp []netip.AddrPort) (*sourceConn, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil || s.closed || s.host == nil {
-		abort(c)
-		return nil, errors.Join(net.ErrClosed, s.fault)
-	}
-	tracked := &sourceConn{Conn: c, owner: s, udp: udp}
-	s.live[tracked] = struct{}{}
-	return tracked, nil
 }
 
 func (c Config) admit(source netip.Addr, local, forwarded, targets []netip.AddrPort) ([]netip.Addr, error) {
@@ -376,3 +412,33 @@ func Open(ctx context.Context, cfg Config) (*Dialer, error) { return open(ctx, c
 // on Linux. A relative path matches ErrInvalid. Other operating systems
 // return an error matching errors.ErrUnsupported.
 func Recover(ctx context.Context, stateDir string) error { return recoverState(ctx, stateDir) }
+
+type flowRegistry interface {
+	remember(ctx context.Context, conn net.Conn, proto string, target netip.AddrPort) (func() error, error)
+}
+
+func (s *Dialer) trackLAN(ctx context.Context, c net.Conn, udp []netip.AddrPort, lan, proto string, target netip.AddrPort) (*sourceConn, error) {
+	var retire func() error
+	if lan != "" {
+		var err error
+		registry, ok := s.host.(flowRegistry)
+		if !ok {
+			abort(c)
+			return nil, errors.ErrUnsupported
+		}
+		retire, err = registry.remember(ctx, c, proto, target)
+		if err != nil {
+			abort(c)
+			return nil, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fault != nil || s.closed || s.host == nil {
+		abort(c)
+		return nil, errors.Join(net.ErrClosed, s.fault)
+	}
+	tracked := &sourceConn{Conn: c, owner: s, udp: udp, retire: retire, endpoint: endpoint{proto, target}, lan: lan}
+	s.live[tracked] = struct{}{}
+	return tracked, nil
+}

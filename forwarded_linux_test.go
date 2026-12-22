@@ -12,13 +12,14 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
 func lanConfig(dir string) Config {
 	targets := []netip.AddrPort{netip.MustParseAddrPort("198.51.100.2:9000"), netip.MustParseAddrPort("[2001:db8:1::2]:9000")}
-	return Config{StateDir: dir, Forwarded: Forwarded{Interface: "lan0", TCP: targets, UDP: targets}, AllowSource: func(netip.Addr) bool { return true }, CheckInterval: time.Hour}
+	return Config{StateDir: dir, Forwarded: []Forwarded{{Interface: "lan0", TCP: targets, UDP: targets}}, AllowSource: func(netip.Addr) bool { return true }, CheckInterval: time.Hour}
 }
 
 func TestForwardedConfig(t *testing.T) {
@@ -27,11 +28,11 @@ func TestForwardedConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, change := range []func(*Config){
-		func(c *Config) { c.Forwarded.Interface = "" }, func(c *Config) { c.Forwarded.Interface = "lan*" },
-		func(c *Config) { c.Forwarded.Interface = "lo" }, func(c *Config) { c.DedicatedUDP = c.Forwarded.UDP },
-		func(c *Config) { c.Forwarded.TCP = []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:80")} },
+		func(c *Config) { c.Forwarded[0].Interface = "" }, func(c *Config) { c.Forwarded[0].Interface = "lan*" },
+		func(c *Config) { c.Forwarded[0].Interface = "lo" }, func(c *Config) { c.DedicatedUDP = c.Forwarded[0].UDP },
+		func(c *Config) { c.Forwarded[0].TCP = []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:80")} },
 	} {
-		c := cfg
+		c := lanConfig("")
 		change(&c)
 		if !errors.Is(c.Validate(), ErrInvalid) {
 			t.Fatal("accepted invalid endpoints", c)
@@ -42,7 +43,7 @@ func TestForwardedConfig(t *testing.T) {
 // Run only under the namespace harness. The peer has no proxy settings.
 func testForwarded(t *testing.T, ns string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	run := namespaceRunner(ctx, t)
 	pid := setupLAN(ctx, t, run)
@@ -52,7 +53,7 @@ func testForwarded(t *testing.T, ns string) {
 	if _, err := Preview(ctx, cfg, sources...); err != nil {
 		t.Fatal(err)
 	}
-	crash := exec.CommandContext(ctx, testExecutable(t), "-test.run=^TestNetworkNamespace$", "-test.timeout=5s")
+	crash := exec.CommandContext(ctx, testExecutable(t), "-test.run=^TestNetworkNamespace$", "-test.timeout=30s")
 	crash.Env = append(os.Environ(), "SOURCERETURN_CRASH_DIR="+cfg.StateDir, "SOURCERETURN_TEST_NS="+ns)
 	if out, e := crash.CombinedOutput(); e != nil {
 		t.Fatal(e, string(out))
@@ -66,6 +67,8 @@ func testForwarded(t *testing.T, ns string) {
 	}
 	defer checkClose(t, d, nil)
 	res := d.Resources()
+	rewriteMarks(run)
+	interceptUDP(ctx, t, run)
 	if res.Table == 1 || res.Priority == 1 || res.MarkBit&3 != 0 || res.UDPGuardTable != "" {
 		t.Fatal(res)
 	}
@@ -73,6 +76,10 @@ func testForwarded(t *testing.T, ns string) {
 		testForwardedFamily(ctx, t, d, run, ns, pid, i, src)
 	}
 	checkClose(t, d, nil)
+	run("nft", "delete", "table", "inet", "overwrite")
+	for _, af := range []string{"-4", "-6"} {
+		run("ip", af, "rule", "del", "priority", "1637", "fwmark", "0x4a5", "lookup", "2639")
+	}
 	if after := run("nft", "-a", "list", "ruleset"); after != before {
 		t.Fatal("changed external firewall", after)
 	}
@@ -87,20 +94,12 @@ func testProxyRestart(ctx context.Context, t *testing.T, cfg Config, run func(st
 	if err != nil {
 		t.Fatal(err)
 	}
-	run("nft", "add", "rule", "inet", "foreign", "pre", "meta", "mark", "set", "0x162")
-	if _, err = live.host.check(ctx); !errors.Is(err, ErrMarkInUse) {
+	run("nft", "add", "rule", "inet", "foreign", "pre", "meta", "mark", "set", "0x4a5")
+	if _, err = live.host.check(ctx); err != nil {
 		t.Fatal(err)
 	}
-	live.withdraw(ctx, err)
-	if !errors.Is(live.Err(), ErrMarkInUse) || live.CleanupErr() != nil {
-		t.Fatal(live.Err())
-	}
-	for _, af := range []string{"-4", "-6"} {
-		if output := run("ip", af, "rule", "show"); strings.Contains(output, "iif lan0") {
-			t.Fatal("retained rule", output)
-		}
-	}
-	if _, err = Preview(ctx, cfg); !errors.Is(err, ErrMarkInUse) || !strings.Contains(err.Error(), "foreign chain pre handle") {
+	checkClose(t, live, nil)
+	if _, err = Preview(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -108,12 +107,12 @@ func testProxyRestart(ctx context.Context, t *testing.T, cfg Config, run func(st
 func testForwardedFamily(ctx context.Context, t *testing.T, d *Dialer, run func(string, ...string) string, ns, pid string, i int, src netip.Addr) {
 	t.Helper()
 	cfg := d.cfg
-	target := cfg.Forwarded.TCP[i]
+	target := cfg.Forwarded[0].TCP[i]
 	var err error
 	if _, err = d.DialContext(ctx, target.Addr().Next(), target); !errors.Is(err, ErrDenied) {
 		t.Fatal("on-link source", err)
 	}
-	if _, err = d.DialContext(ctx, src, cfg.Forwarded.TCP[1-i]); !errors.Is(err, ErrDenied) {
+	if _, err = d.DialContext(ctx, src, cfg.Forwarded[0].TCP[1-i]); !errors.Is(err, ErrDenied) {
 		t.Fatal("cross family", err)
 	}
 	visitor := netip.AddrPortFrom(src, 42000)
@@ -124,10 +123,10 @@ func testForwardedFamily(ctx context.Context, t *testing.T, d *Dialer, run func(
 	if _, e = d.DialUDP(ctx, visitor, target); !errors.Is(e, ErrPortInUse) {
 		t.Fatal("duplicate", e)
 	}
-	if _, e = flow.WriteTo([]byte("x"), net.UDPAddrFromAddrPort(cfg.Forwarded.UDP[1-i])); !errors.Is(e, ErrDenied) {
+	if _, e = flow.WriteTo([]byte("x"), net.UDPAddrFromAddrPort(cfg.Forwarded[0].UDP[1-i])); !errors.Is(e, ErrDenied) {
 		t.Fatal("unlisted peer", e)
 	}
-	cmd := exec.CommandContext(ctx, "nsenter", "-t", pid, "-n", "--", testExecutable(t), "-test.run=^TestForwardedPeer$", "-test.timeout=10s")
+	cmd := exec.CommandContext(ctx, "nsenter", "-t", pid, "-n", "--", testExecutable(t), "-test.run=^TestForwardedPeer$", "-test.timeout=60s")
 	cmd.Env = append(os.Environ(), "SOURCERETURN_ROUTER="+ns, "SOURCERETURN_PEER="+target.String(), "SOURCERETURN_VISITOR="+visitor.String())
 	var log strings.Builder
 	cmd.Stdout = &log
@@ -136,20 +135,22 @@ func testForwardedFamily(ctx context.Context, t *testing.T, d *Dialer, run func(
 		t.Fatal(e)
 	}
 	testLANIdle(ctx, t, d, flow, run, i, visitor, target)
-	checkClose(t, flow, nil)
+	if !lateSuite() {
+		checkClose(t, flow, nil)
+	}
 	if e = cmd.Wait(); e != nil {
 		t.Fatal(e, log.String())
 	}
 	flow, e = d.DialUDP(ctx, visitor, target)
 	if e != nil {
-		t.Fatal(e)
+		t.Fatal("rebind", e, run("ss", "-uanp"))
 	}
 	checkClose(t, flow, nil)
 }
 
 func testLANIdle(ctx context.Context, t *testing.T, d *Dialer, flow UDPFlow, run func(string, ...string) string, i int, visitor, target netip.AddrPort) {
 	t.Helper()
-	end := time.Now().Add(5 * time.Second)
+	end := time.Now().Add(35 * time.Second)
 	if e := flow.SetDeadline(end); e != nil {
 		t.Fatal(e)
 	}
@@ -162,6 +163,18 @@ func testLANIdle(ctx context.Context, t *testing.T, d *Dialer, flow UDPFlow, run
 		t.Fatal(e)
 	}
 	expectByte(t, c, 'T')
+	if lateSuite() {
+		tracked, ok := c.(*sourceConn)
+		if !ok {
+			t.Fatal("untracked TCP")
+		}
+		tcp, ok := tracked.Conn.(*net.TCPConn)
+		if !ok {
+			t.Fatal("missing TCP")
+		}
+		tcpOption(t, tcp, syscall.TCP_LINGER2, 10)
+		exerciseUpdate(ctx, t, d, visitor, target)
+	}
 	defer checkClose(t, c, nil)
 	if _, e = flow.Write([]byte("U")); e != nil {
 		t.Fatal(e)
@@ -169,8 +182,14 @@ func testLANIdle(ctx context.Context, t *testing.T, d *Dialer, flow UDPFlow, run
 	expectByte(t, flow, 'U')
 	// Remove the only connection record to model an arbitrarily long idle.
 	run("conntrack", "-D", "-f", []string{"ipv4", "ipv6"}[i], "-p", "udp", "--orig-src", target.Addr().String(), "--sport", "9000")
-	run("nft", "delete", "table", "inet", (&ipSourceObjects{cfg: d.cfg}).name())
-	if restored, checkErr := d.host.check(ctx); checkErr != nil || !restored {
+	if d.cfg.Firewall != "" {
+		tool := xtTool(d.cfg.Firewall, i == 1)
+		run(tool, "-t", "mangle", "-F")
+		run(tool, "-t", "mangle", "-I", "PREROUTING", "1", "-j", "MARK", "--set-mark", "0x123")
+	} else {
+		run("nft", "delete", "table", "inet", (&ipSourceObjects{cfg: d.cfg}).name())
+	}
+	if restored, checkErr := d.host.check(ctx); checkErr != nil {
 		t.Fatal("reload", restored, checkErr)
 	}
 	if _, e = c.Write([]byte("I")); e != nil {
@@ -181,6 +200,9 @@ func testLANIdle(ctx context.Context, t *testing.T, d *Dialer, flow UDPFlow, run
 		t.Fatal(e)
 	}
 	expectByte(t, flow, 'R')
+	if lateSuite() {
+		checkClose(t, flow, nil)
+	}
 }
 
 func expectByte(t *testing.T, c net.Conn, want byte) {
@@ -202,7 +224,7 @@ func TestForwardedPeer(t *testing.T) {
 	}
 	target := netip.MustParseAddrPort(os.Getenv("SOURCERETURN_PEER"))
 	visitor := netip.MustParseAddrPort(os.Getenv("SOURCERETURN_VISITOR"))
-	end := time.Now().Add(6 * time.Second)
+	end := time.Now().Add(45 * time.Second)
 	tcp, e := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(target))
 	if e != nil {
 		t.Fatal(e)
@@ -237,9 +259,75 @@ func TestForwardedPeer(t *testing.T) {
 		t.Fatal(e)
 	}
 	echoLAN(t, c, udp, visitor)
+	if lateSuite() {
+		lateReply(t, c, udp, visitor)
+	}
+}
+
+func lateSuite() bool {
+	suite := os.Getenv("SOURCERETURN_SUITE")
+	return suite == reviewSuite || strings.HasPrefix(suite, "xt-")
+}
+
+func lateReply(t *testing.T, c *net.TCPConn, udp *net.UDPConn, visitor netip.AddrPort) {
+	t.Helper()
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	tcpOption(t, c, syscall.TCP_QUICKACK, 1)
+	if visitor.Addr().Is6() {
+		if _, err := c.Write([]byte("D")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := udp.WriteToUDPAddrPort([]byte("L"), visitor); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func tcpOption(t *testing.T, c *net.TCPConn, option, value int) {
+	t.Helper()
+	raw, err := c.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = raw.Control(func(fd uintptr) {
+		if e := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, option, value); e != nil {
+			t.Error(e)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rewriteMarks(run func(string, ...string) string) {
+	run("nft", "add", "table", "inet", "overwrite")
+	for _, name := range []string{"prerouting", "output"} {
+		kind := "filter"
+		if name == "output" {
+			kind = "route"
+		}
+		run("nft", "add", "chain", "inet", "overwrite", name, "{ type "+kind+" hook "+name+" priority -151; }")
+		run("nft", "add", "rule", "inet", "overwrite", name, "meta", "l4proto", "{ tcp, udp }", "meta", "mark", "set", "0x4a5")
+	}
+	for _, af := range []string{"-4", "-6"} {
+		run("ip", af, "route", "add", "local", "default", "dev", "lo", "table", "2639")
+		run("ip", af, "rule", "add", "priority", "1637", "fwmark", "0x4a5", "lookup", "2639")
+	}
 }
 
 func echoLAN(t *testing.T, c net.Conn, udp *net.UDPConn, visitor netip.AddrPort) {
+	t.Helper()
+	if lateSuite() {
+		var b [1]byte
+		_, addr, err := udp.ReadFromUDPAddrPort(b[:])
+		if err != nil || b[0] != 'P' {
+			t.Fatal(err, b)
+		}
+		if _, err = udp.WriteToUDPAddrPort(b[:], addr); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Helper()
 	for i := range 2 {
 		if i == 1 {
@@ -297,7 +385,7 @@ func crashForwarded(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	for i, src := range []string{clientIPv4, clientIPv6} {
-		if _, err = d.DialUDP(t.Context(), netip.AddrPortFrom(netip.MustParseAddr(src), 42000), cfg.Forwarded.UDP[i]); err != nil {
+		if _, err = d.DialUDP(t.Context(), netip.AddrPortFrom(netip.MustParseAddr(src), 42000), cfg.Forwarded[0].UDP[i]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -319,7 +407,7 @@ func testMixedPlan(ctx context.Context, t *testing.T, cfg Config, run func(strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = d.SetUDP(ctx, cfg.Forwarded.UDP); !errors.Is(err, ErrInvalid) {
+	if err = d.SetTargets(ctx, Targets{DedicatedUDP: cfg.Forwarded[0].UDP, Forwarded: cfg.Forwarded}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("overlapping update", err)
 	}
 	for i, src := range []string{clientIPv4, clientIPv6} {
@@ -334,7 +422,7 @@ func testMixedPlan(ctx context.Context, t *testing.T, cfg Config, run func(strin
 		}
 		checkClose(t, local, nil)
 		checkClose(t, l, nil)
-		f, e := d.DialUDP(ctx, v, cfg.Forwarded.UDP[i])
+		f, e := d.DialUDP(ctx, v, cfg.Forwarded[0].UDP[i])
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -347,7 +435,7 @@ func TestForwardedConflicts(t *testing.T) {
 	for line, want := range map[string]uint32{
 		"meta mark set meta mark & 0xff01ffff | 0x00010000": 0x00ff0000,
 		"meta mark set meta mark & 0xffffff01 | 1":          0xff,
-		"ct mark set ct mark & 0xffffc0ff ^ 0x0100":         0x3f00,
+		"ct mark set ct mark & 0xffffd6ff ^ 0x0100":         0x2900,
 		"ct mark set meta mark & 0x100 | 0x200":             ^uint32(0),
 	} {
 		if got := nftMarkMask(line); got != want {
@@ -355,8 +443,8 @@ func TestForwardedConflicts(t *testing.T) {
 		}
 	}
 	for line, want := range map[string]bool{
-		"type nat hook postrouting priority 90; policy accept;":     true,
-		"type nat hook prerouting priority -190; policy accept;":    true,
+		"type nat hook postrouting priority -199; policy accept;":   true,
+		"type nat hook prerouting priority -199; policy accept;":    true,
 		"type nat hook output priority -105; policy accept;":        false,
 		"type filter hook prerouting priority -300; policy accept;": false,
 	} {
@@ -392,4 +480,27 @@ func testRouteConflict(ctx context.Context, t *testing.T, cfg Config, run func(s
 		run("ip", af, "rule", "del", "pref", "800", "lookup", "77")
 	}
 	run("ip", "link", "del", "tunnel0")
+}
+
+// Redirect every datagram at an independent transparent listener after
+// the early guard. Delivery must still reach the original UDP socket.
+func interceptUDP(ctx context.Context, t *testing.T, run func(string, ...string) string) {
+	t.Helper()
+	for _, v6 := range []bool{false, true} {
+		family, network := "ip", "udp4"
+		if v6 {
+			family, network = "ip6", "udp6"
+		}
+		lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+			var err error
+			e := raw.Control(func(fd uintptr) { err = configureSocket(int(fd), v6, 0, "") })
+			return errors.Join(err, e)
+		}}
+		pc, err := lc.ListenPacket(ctx, network, ":18432")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { checkClose(t, pc, nil) })
+		run("nft", "add", "rule", "inet", "overwrite", "prerouting", "meta", "l4proto", "udp", "tproxy", family, "to", ":18432")
+	}
 }

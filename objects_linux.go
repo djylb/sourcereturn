@@ -11,26 +11,27 @@ import (
 // A before-image of every occupied identity is obtained in one preflight.
 // Admission requires all reserved identities vacant. Snapshots after creation
 // include exact attributes and, for nft, all children and their handles.
-type sourceObjects [returnNFT + 1]string
+type sourceObjects [returnLAN6 + 1]string
 
 const (
 	returnRoute = iota
 	returnRule
 	returnRoute6
 	returnRule6
+	returnNFT
 	returnLAN
 	returnLAN6
-	returnNFT
 )
 
 func objectName(index int) string {
-	return [...]string{"IPv4 route", "IPv4 rule", "IPv6 route", "IPv6 rule", "IPv4 LAN rule", "IPv6 LAN rule", "nft table"}[index]
+	return [...]string{"IPv4 route", "IPv4 rule", "IPv6 route", "IPv6 rule", "nft table", "IPv4 LAN rule", "IPv6 LAN rule"}[index]
 }
 
 // Identity snapshots and conflicts with other objects serve different
 // decisions: a conflict fences admission but cannot erase readback of
 // the private objects we still have to release.
 type sourceInspection struct {
+	partial  bool
 	guard    string
 	used     *inventory
 	objects  sourceObjects
@@ -50,7 +51,9 @@ type sourceJournal struct {
 	Namespace string
 	Config    Config
 	Token     string
-	Owned     sourceObjects
+	// Keep the original five slots and pending numbers stable on disk.
+	Owned [returnNFT + 1]string
+	LAN   [2]string
 	// Pending records the create before its acknowledgement. A process
 	// death before readback never justifies deletion by shape alone.
 	Pending int // object index plus one, or zero
@@ -60,6 +63,21 @@ type sourceJournal struct {
 	Active bool
 	// Extra families acquired by live updates stay routed until shutdown.
 	Routed [2]bool
+}
+
+func (j *sourceJournal) objects() sourceObjects {
+	var out sourceObjects
+	copy(out[:], j.Owned[:])
+	copy(out[returnLAN:], j.LAN[:])
+	return out
+}
+
+func (j *sourceJournal) record(i int, value string) {
+	if i < returnLAN {
+		j.Owned[i] = value
+	} else {
+		j.LAN[i-returnLAN] = value
+	}
 }
 
 type returnObjects struct {
@@ -83,7 +101,7 @@ func (r *returnObjects) installObserved(ctx context.Context, observed sourceInsp
 	}
 	now := observed.objects
 	for i, s := range now {
-		if s != "" && s != r.state.Owned[i] {
+		if s != "" && s != r.state.objects()[i] {
 			return false, r.ownerConflict(i, "occupied or replaced")
 		}
 	}
@@ -106,7 +124,7 @@ func (r *returnObjects) installObserved(ctx context.Context, observed sourceInsp
 		if !r.driver.owns(i, updated.objects[i]) {
 			return restored, r.ownerConflict(i, "failed verification after add")
 		}
-		r.state.Owned[i] = updated.objects[i]
+		r.state.record(i, updated.objects[i])
 		r.state.Pending = 0
 		if err = r.save(r.state); err != nil {
 			return restored, err
@@ -128,15 +146,15 @@ func (r *returnObjects) installObserved(ctx context.Context, observed sourceInsp
 
 func (r *returnObjects) undo(ctx context.Context) error {
 	var errs []error
-	for i := len(r.state.Owned) - 1; i >= 0; i-- {
-		if r.state.Owned[i] == "" && r.state.Pending != i+1 {
+	for i := len(r.state.objects()) - 1; i >= 0; i-- {
+		if r.state.objects()[i] == "" && r.state.Pending != i+1 {
 			continue
 		}
 		if err := r.removeOwned(ctx, i); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		r.state.Owned[i] = ""
+		r.state.record(i, "")
 		if r.state.Pending == i+1 {
 			r.state.Pending = 0
 		}
@@ -155,10 +173,11 @@ func (r *returnObjects) removeOwned(ctx context.Context, i int) error {
 		return err
 	}
 	now := observed.objects[i]
+	complete := i != returnNFT || !observed.partial && !flushedTable(r.state.Owned[returnNFT], now)
 	switch {
-	case now == "":
+	case now == "" && complete:
 		return nil
-	case now != r.state.Owned[i] && (r.state.Pending != i+1 || !r.driver.owns(i, now)):
+	case complete && now != r.state.objects()[i] && (r.state.Pending != i+1 || !r.driver.owns(i, now)):
 		return r.ownerConflict(i, "retained due to unverified owner or content")
 	}
 	if err = r.driver.remove(ctx, i, now); err != nil {
@@ -168,7 +187,7 @@ func (r *returnObjects) removeOwned(ctx context.Context, i int) error {
 	if err != nil {
 		return err
 	}
-	if after.objects[i] != "" {
+	if after.objects[i] != "" || i == returnNFT && after.partial {
 		return r.ownerConflict(i, "still present after removal")
 	}
 	return nil
@@ -184,8 +203,8 @@ func (r *returnObjects) release(ctx context.Context, clearMarks func(verified bo
 		if err != nil {
 			markErr = err
 		} else {
-			verified := observed.conflict == nil && observed.objects == r.state.Owned
-			for i, s := range r.state.Owned {
+			verified := observed.conflict == nil && observed.objects == r.state.objects()
+			for i, s := range r.state.objects() {
 				verified = verified && (!r.state.wants(i) || s != "")
 			}
 			markErr = clearMarks(verified)
@@ -204,5 +223,5 @@ func (r *returnObjects) ownerConflict(i int, detail string) error {
 }
 
 func (j *sourceJournal) wants(i int) bool {
-	return j.Config.wants(i) || i < returnLAN && j.Routed[i/returnRoute6]
+	return j.Config.wants(i) || i < returnNFT && j.Routed[i/returnRoute6]
 }

@@ -35,10 +35,7 @@ func configureUDP(fd int, v6 bool, bit uint32, lan string) error {
 }
 
 func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, targets []netip.AddrPort, addrs []netip.Addr) (UDPFlow, error) {
-	lan := ""
-	if slices.Contains(s.cfg.Forwarded.UDP, targets[0]) {
-		lan = s.cfg.Forwarded.Interface
-	}
+	lan, _ := s.cfg.lan(udpProtocol, targets[0])
 	for _, target := range targets {
 		if err := checkPath(ctx, visitor.Addr(), target, udpProtocol, s.Resources(), lan); err != nil {
 			return nil, err
@@ -55,17 +52,14 @@ func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, targets []
 	}
 	control := func(_, _ string, raw syscall.RawConn) error {
 		var sockErr error
-		e := raw.Control(func(fd uintptr) { sockErr = configureUDP(int(fd), v6, s.cfg.MarkBit, lan) })
+		e := raw.Control(func(fd uintptr) { sockErr = configureUDP(int(fd), v6, s.cfg.resources().socketMark(lan), lan) })
 		return errors.Join(e, sockErr)
 	}
-	var pc io.Closer
-	if lan != "" {
-		d := net.Dialer{LocalAddr: net.UDPAddrFromAddrPort(visitor), Control: control}
-		pc, err = d.DialContext(ctx, network, targets[0].String())
-	} else {
-		lc := net.ListenConfig{Control: control}
-		pc, err = lc.ListenPacket(ctx, network, visitor.String())
-	}
+	// A connected socket can capture a destination-translated reply in
+	// early demultiplexing before the forwarding hook. Keep the binding
+	// unconnected and check the exact peer on every receive.
+	lc := net.ListenConfig{Control: control}
+	pc, err := lc.ListenPacket(ctx, network, visitor.String())
 	if errors.Is(err, syscall.EADDRINUSE) {
 		return nil, &CheckError{Reason: ErrPortInUse, Object: visitor.String(), Err: errors.Join(ErrConflict, err)}
 	}
@@ -77,7 +71,7 @@ func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, targets []
 		_ = pc.Close()
 		return nil, ErrInvalid
 	}
-	tracked, err := s.track(socket, slices.Clone(targets))
+	tracked, err := s.trackLAN(ctx, socket, slices.Clone(targets), lan, udpProtocol, targets[0])
 	if err != nil {
 		return nil, err
 	}
@@ -97,13 +91,7 @@ func (f *udpFlow) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return f.send(b, dst.AddrPort())
 }
 func (f *udpFlow) send(b []byte, ap netip.AddrPort) (int, error) {
-	var n int
-	var err error
-	if f.loopback == 0 {
-		n, err = f.socket.Write(b)
-	} else {
-		n, err = f.socket.WriteToUDPAddrPort(b, ap)
-	}
+	n, err := f.socket.WriteToUDPAddrPort(b, ap)
 	if err != nil {
 		f.drainError()
 	}
@@ -174,45 +162,58 @@ func (f *udpFlow) drainError() {
 	})
 }
 
-func (s *Dialer) setUDP(ctx context.Context, targets []netip.AddrPort) error {
+func (s *Dialer) setTargets(ctx context.Context, t Targets) error {
 	h, ok := s.host.(*linuxSourceHost)
 	if !ok {
 		return errors.ErrUnsupported
 	}
+	t.Forwarded = cloneLAN(t.Forwarded)
+	t.DedicatedTCP = slices.Clone(t.DedicatedTCP)
+	t.DedicatedUDP = slices.Clone(t.DedicatedUDP)
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	err := h.authorizeTargets(ctx, t)
+	pending := h.state.Next != nil
+	s.guarded.Store(h.state.Guard.Token != "")
+	h.mu.Unlock()
+	if pending {
+		return errors.Join(err, s.applyTargets(Targets{}))
+	}
+	if err != nil {
+		return err
+	}
+	return s.applyTargets(t)
+}
+
+func (h *linuxSourceHost) authorizeTargets(ctx context.Context, t Targets) error {
 	if h.state.Next != nil {
 		return ErrCleanupRequired
 	}
-	if len(targets) == 0 && len(s.udpTargets) == 0 {
-		return nil
-	}
-	err := h.replaceUDP(ctx, slices.Clone(targets))
-	if err != nil && h.state.Next == nil {
+	c := h.state.Config
+	requested := Config{Forwarded: t.Forwarded, DedicatedTCP: t.DedicatedTCP, DedicatedUDP: t.DedicatedUDP}
+	if err := requested.validateResources(); err != nil {
 		return err
 	}
-	// A failed readback fences UDP until the monitor withdraws the plan.
-	s.udpTargets = h.state.Config.DedicatedUDP
-	if err != nil {
-		s.udpTargets = nil
-	}
-	s.guarded.Store(h.state.Guard.Token != "")
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for c := range s.live {
-		for _, target := range c.udp {
-			if !slices.Contains(s.udpTargets, target) && !slices.Contains(s.cfg.Forwarded.UDP, target) {
-				abort(c.Conn)
-				delete(s.live, c)
-				break
+	for _, g := range requested.groups() {
+		if !g.lan && g.protocol == udpProtocol {
+			continue
+		}
+		for _, ap := range g.targets {
+			if !c.targets().allows(g.protocol, ap, g.device) {
+				return ErrDenied
 			}
 		}
 	}
-	return err
+	if slices.Equal(t.DedicatedUDP, c.DedicatedUDP) {
+		return nil
+	}
+	return h.replaceUDP(ctx, t.DedicatedUDP)
 }
 
 func (h *linuxSourceHost) replaceUDP(ctx context.Context, targets []netip.AddrPort) error {
 	c := h.state.Config
+	if len(targets) > 0 && c.lanOnly() && c.LANMark == 0 {
+		return ErrDenied
+	}
 	c.DedicatedUDP = targets
 	if err := c.validateResources(); err != nil {
 		return err
@@ -246,4 +247,40 @@ func (h *linuxSourceHost) replaceUDP(ctx context.Context, targets []netip.AddrPo
 	}
 	g := udpGuard{Token: newToken(), Ports: udpPorts(h.state.Guard.Ports, targets)}
 	return h.updateNFT(ctx, now, &udpChange{Guard: g, Targets: targets, Live: true})
+}
+
+func (c Config) targets() Targets { return Targets{c.DedicatedTCP, c.DedicatedUDP, c.Forwarded} }
+
+func (t Targets) allows(proto string, target netip.AddrPort, lan string) bool {
+	if lan != "" {
+		device, _ := (Config{Forwarded: t.Forwarded}).lan(proto, target)
+		return device == lan
+	}
+	if proto == udpProtocol {
+		return slices.Contains(t.DedicatedUDP, target)
+	}
+	return slices.Contains(t.DedicatedTCP, target)
+}
+
+func (s *Dialer) applyTargets(t Targets) error {
+	s.cfg.DedicatedTCP, s.cfg.DedicatedUDP, s.cfg.Forwarded = t.DedicatedTCP, t.DedicatedUDP, t.Forwarded
+	s.mu.Lock()
+	var removed []*sourceConn
+	for c := range s.live {
+		if !t.allows(c.endpoint.protocol, c.endpoint.target, c.lan) || slices.ContainsFunc(c.udp, func(ap netip.AddrPort) bool { return !t.allows(udpProtocol, ap, c.lan) }) {
+			removed = append(removed, c)
+			delete(s.live, c)
+		}
+	}
+	s.mu.Unlock()
+	var errs []error
+	for _, c := range removed {
+		if tcp, ok := c.Conn.(interface{ SetLinger(seconds int) error }); ok {
+			_ = tcp.SetLinger(0)
+		}
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

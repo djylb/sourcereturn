@@ -75,20 +75,18 @@ func TestJournalIdentity(t *testing.T) {
 
 func TestTrackedEndpointClassification(t *testing.T) {
 	cfg := systemConfig(t.TempDir())
-	for _, entry := range []struct {
-		line string
-		own  bool
-	}{
-		{"tcp 6 src=192.0.2.2 dst=192.0.2.1 sport=1024 dport=8080 src=192.0.2.1 dst=192.0.2.2 sport=8080 dport=1024 mark=20", true},
-		{"tcp 6 dst=2001:db8::1 dport=8080 zone=0", true},
-		{"tcp 6 dst=2001:db8::1 dport=8080 zone=1", false},
-		{"tcp 6 dst=2001:db8::1 dport=8081", false},
-		{"udp 17 dst=192.0.2.1 dport=8080", false},
-		{"", false}, {"tcp 6 dport=42", false},
-	} {
-		if cfg.ownsFlow(entry.line) != entry.own {
-			t.Errorf("tracked flow %q", entry.line)
-		}
+	flow := trackedFlow{tcp: true, target: cfg.DedicatedTCP[0]}
+	if !flow.owned(cfg) {
+		t.Fatal("ignored dedicated endpoint")
+	}
+	flow.otherZone = true
+	if flow.owned(cfg) {
+		t.Fatal("adopted different zone")
+	}
+	flow.otherZone = false
+	flow.tcp = false
+	if flow.owned(cfg) {
+		t.Fatal("adopted UDP")
 	}
 }
 

@@ -36,7 +36,7 @@ func TestMonitorAndCleanupRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := new(monitoredHost)
 		d := Dialer{host: h, done: make(chan struct{}), scope: lifecycle.New(t.Context(), lifecycle.CancelOnError()), cfg: Config{CheckInterval: time.Second}}
-		if err := d.scope.Go("monitor", d.watch); err != nil {
+		if err := d.scope.Go("monitor", func(ctx context.Context) error { return d.watch(ctx, nil) }); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -68,8 +68,9 @@ func (*missedRemoval) remove(_ context.Context, _ int, _ string) error { return 
 func TestCleanupRequiresDeletionReadback(t *testing.T) {
 	f := new(missedRemoval)
 	f.now[returnNFT] = fixtureOwned
-	r := returnObjects{driver: f, state: sourceJournal{Owned: f.now}, save: func(sourceJournal) error { return nil }}
-	if err := r.undo(t.Context()); !errors.Is(err, ErrConflict) || r.state.Owned != f.now {
+	r := returnObjects{driver: f, state: sourceJournal{}, save: func(sourceJournal) error { return nil }}
+	r.state.record(returnNFT, fixtureOwned)
+	if err := r.undo(t.Context()); !errors.Is(err, ErrConflict) || r.state.objects() != f.now {
 		t.Fatal("forgot unremoved object", err, r.state)
 	}
 }

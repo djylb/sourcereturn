@@ -62,6 +62,7 @@ func preview(ctx context.Context, c Config, sources []netip.Addr) (Report, error
 			err = &CheckError{Reason: ErrCleanupRequired, Object: "journal", Err: errors.Join(ErrConflict, err)}
 		}
 	}
+	c.Firewall = c.chooseFirewall(ctx)
 	report := evaluate(ctx, c, journal, sources)
 	report.Cleanup = journal.status()
 	report.Cleanup.Pending = err != nil
@@ -101,15 +102,18 @@ func (u *inventory) external(ctx context.Context, c Config, active bool) error {
 	if err := u.tableNames(); err != nil {
 		return err
 	}
+	if c.Firewall != "" {
+		return nil
+	}
 	if err := u.legacy(ctx, c); err != nil {
 		return err
+	}
+	if c.lanOnly() {
+		return nil
 	}
 	return u.tracked(ctx, c, active)
 }
 
-func (h *linuxSourceHost) checkExternal(ctx context.Context, live bool) error {
-	return h.checkConfig(ctx, h.state.Config, live, nil)
-}
 func (h *linuxSourceHost) checkConfig(ctx context.Context, c Config, live bool, u *inventory) error {
 	startup := u != nil
 	if u == nil {
@@ -121,7 +125,7 @@ func (h *linuxSourceHost) checkConfig(ctx context.Context, c Config, live bool, 
 	if _, err := u.choose(c, Resources{}); err != nil {
 		return err
 	}
-	if !live {
+	if !live || c.lanOnly() && !startup {
 		return u.targetConflict(c)
 	}
 	addrs, err := h.interfaces()
@@ -149,7 +153,7 @@ func (r *Report) checkEndpoints(ctx context.Context, c Config, u *inventory, add
 			f.Err = errors.Join(f.Err, diagnostic("rp_filter", checkRPF()))
 		}
 		for _, group := range c.groups() {
-			if !hasFamily(group.targets, i == 1) {
+			if group.lan && !startup || !hasFamily(group.targets, i == 1) {
 				continue
 			}
 			var probe error
@@ -160,11 +164,7 @@ func (r *Report) checkEndpoints(ctx context.Context, c Config, u *inventory, add
 				if ap.Addr().Is6() != (i == 1) {
 					continue
 				}
-				lan := ""
-				if group.lan {
-					lan = c.Forwarded.Interface
-				}
-				checks := u.targetChecks(ctx, ap, group.protocol, lan, addrs, sources, probe)
+				checks := u.targetChecks(ctx, ap, group.protocol, group.device, addrs, sources, probe)
 				f.Targets = append(f.Targets, checks...)
 			}
 		}
