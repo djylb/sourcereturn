@@ -31,11 +31,12 @@ func objectName(index int) string {
 // decisions: a conflict fences admission but cannot erase readback of
 // the private objects we still have to release.
 type sourceInspection struct {
-	partial  bool
-	guard    string
-	used     *inventory
-	objects  sourceObjects
-	conflict error
+	partialLAN [2]string
+	partial    bool
+	guard      string
+	used       *inventory
+	objects    sourceObjects
+	conflict   error
 }
 
 type objectDriver interface {
@@ -46,6 +47,8 @@ type objectDriver interface {
 }
 
 type sourceJournal struct {
+	Previous  *previousPlan
+	Positions map[string]int
 	Guard     udpGuard
 	Next      *udpChange
 	Namespace string
@@ -100,10 +103,8 @@ func (r *returnObjects) installObserved(ctx context.Context, observed sourceInsp
 		return false, observed.conflict
 	}
 	now := observed.objects
-	for i, s := range now {
-		if s != "" && s != r.state.objects()[i] {
-			return false, r.ownerConflict(i, "occupied or replaced")
-		}
+	if err = r.verifyObserved(now); err != nil {
+		return false, err
 	}
 	restored := false
 	for i, s := range now {
@@ -114,12 +115,20 @@ func (r *returnObjects) installObserved(ctx context.Context, observed sourceInsp
 		if err = r.save(r.state); err != nil {
 			return restored, err
 		}
-		if err = r.driver.add(ctx, i); err != nil {
-			return restored, err
+		if p, ok := r.driver.(*ipSourceObjects); ok && i >= returnLAN {
+			err = p.changeRouting(ctx, i, true, observed.partialLAN[i-returnLAN])
+		} else {
+			err = r.driver.add(ctx, i)
+		}
+		if err != nil {
+			return restored, mutationError(err)
 		}
 		updated, e := r.driver.inspect(ctx)
 		if e != nil {
 			return restored, e
+		}
+		if updated.objects[i] == "" && updated.conflict == nil {
+			return restored, errMissing
 		}
 		if !r.driver.owns(i, updated.objects[i]) {
 			return restored, r.ownerConflict(i, "failed verification after add")
@@ -136,8 +145,8 @@ func (r *returnObjects) installObserved(ctx context.Context, observed sourceInsp
 		// install. A successful create does not establish continued ownership
 		// of a rule or route that was replaced while we were adding it.
 		now[i] = updated.objects[i]
-		if updated.objects != now {
-			return true, conflict(ErrOwnerConflict, "objects changed during installation")
+		if err = verifyStable(now, updated); err != nil {
+			return true, err
 		}
 		restored = true
 	}
@@ -174,6 +183,10 @@ func (r *returnObjects) removeOwned(ctx context.Context, i int) error {
 	}
 	now := observed.objects[i]
 	complete := i != returnNFT || !observed.partial && !flushedTable(r.state.Owned[returnNFT], now)
+	if i >= returnLAN && observed.partialLAN[i-returnLAN] != "" {
+		now = observed.partialLAN[i-returnLAN]
+		complete = false
+	}
 	switch {
 	case now == "" && complete:
 		return nil
@@ -187,7 +200,7 @@ func (r *returnObjects) removeOwned(ctx context.Context, i int) error {
 	if err != nil {
 		return err
 	}
-	if after.objects[i] != "" || i == returnNFT && after.partial {
+	if after.objects[i] != "" || i >= returnLAN && after.partialLAN[i-returnLAN] != "" || i == returnNFT && after.partial {
 		return r.ownerConflict(i, "still present after removal")
 	}
 	return nil
@@ -224,4 +237,30 @@ func (r *returnObjects) ownerConflict(i int, detail string) error {
 
 func (j *sourceJournal) wants(i int) bool {
 	return j.Config.wants(i) || i < returnNFT && j.Routed[i/returnRoute6]
+}
+func (r *returnObjects) verifyObserved(now sourceObjects) error {
+	for i, s := range now {
+		if s != "" && r.state.Pending == i+1 && r.driver.owns(i, s) {
+			r.state.record(i, s)
+			r.state.Pending = 0
+			if err := r.save(r.state); err != nil {
+				return err
+			}
+		}
+		if s != "" && s != r.state.objects()[i] {
+			return r.ownerConflict(i, "occupied or replaced")
+		}
+	}
+	return nil
+}
+func verifyStable(now sourceObjects, updated sourceInspection) error {
+	for k, old := range now {
+		if old != "" && updated.objects[k] == "" {
+			return errMissing
+		}
+	}
+	if updated.objects != now {
+		return conflict(ErrOwnerConflict, "objects changed during installation")
+	}
+	return nil
 }

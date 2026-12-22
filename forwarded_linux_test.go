@@ -58,6 +58,9 @@ func testForwarded(t *testing.T, ns string) {
 	if out, e := crash.CombinedOutput(); e != nil {
 		t.Fatal(e, string(out))
 	}
+	if out := run("nft", "list", "ruleset"); strings.Count(out, " . 42000 timeout 10m expires ") != 2 {
+		t.Fatal("live entries after crash", out)
+	}
 	if status, e := InspectCleanup(cfg.StateDir); e != nil || !status.Pending || status.Marks {
 		t.Fatal(status, e)
 	}
@@ -95,7 +98,7 @@ func testProxyRestart(ctx context.Context, t *testing.T, cfg Config, run func(st
 		t.Fatal(err)
 	}
 	run("nft", "add", "rule", "inet", "foreign", "pre", "meta", "mark", "set", "0x4a5")
-	if _, err = live.host.check(ctx); err != nil {
+	if _, err = live.observe(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	checkClose(t, live, nil)
@@ -163,6 +166,9 @@ func testLANIdle(ctx context.Context, t *testing.T, d *Dialer, flow UDPFlow, run
 		t.Fatal(e)
 	}
 	expectByte(t, c, 'T')
+	if i == 0 && (d.cfg.Firewall != "" || os.Getenv("SOURCERETURN_SUITE") == lanSuite) {
+		testExpansion(ctx, t, d, run)
+	}
 	if lateSuite() {
 		tracked, ok := c.(*sourceConn)
 		if !ok {
@@ -182,16 +188,7 @@ func testLANIdle(ctx context.Context, t *testing.T, d *Dialer, flow UDPFlow, run
 	expectByte(t, flow, 'U')
 	// Remove the only connection record to model an arbitrarily long idle.
 	run("conntrack", "-D", "-f", []string{"ipv4", "ipv6"}[i], "-p", "udp", "--orig-src", target.Addr().String(), "--sport", "9000")
-	if d.cfg.Firewall != "" {
-		tool := xtTool(d.cfg.Firewall, i == 1)
-		run(tool, "-t", "mangle", "-F")
-		run(tool, "-t", "mangle", "-I", "PREROUTING", "1", "-j", "MARK", "--set-mark", "0x123")
-	} else {
-		run("nft", "delete", "table", "inet", (&ipSourceObjects{cfg: d.cfg}).name())
-	}
-	if restored, checkErr := d.host.check(ctx); checkErr != nil {
-		t.Fatal("reload", restored, checkErr)
-	}
+	reloadLive(ctx, t, d, run, i)
 	if _, e = c.Write([]byte("I")); e != nil {
 		t.Fatal(e)
 	}
@@ -216,7 +213,7 @@ func expectByte(t *testing.T, c net.Conn, want byte) {
 func TestForwardedPeer(t *testing.T) {
 	router := os.Getenv("SOURCERETURN_ROUTER")
 	if router == "" {
-		return
+		t.Skip("requires the namespace peer environment")
 	}
 	ns, e := os.Readlink("/proc/self/ns/net")
 	if e != nil || ns == router || ns == os.Getenv("SOURCERETURN_PARENT_NS") {
@@ -502,5 +499,18 @@ func interceptUDP(ctx context.Context, t *testing.T, run func(string, ...string)
 		}
 		t.Cleanup(func() { checkClose(t, pc, nil) })
 		run("nft", "add", "rule", "inet", "overwrite", "prerouting", "meta", "l4proto", "udp", "tproxy", family, "to", ":18432")
+	}
+}
+func reloadLive(ctx context.Context, t *testing.T, d *Dialer, run func(string, ...string) string, i int) {
+	t.Helper()
+	if d.cfg.Firewall != "" {
+		tool := xtTool(d.cfg.Firewall, i == 1)
+		run(tool, "-t", "mangle", "-F")
+		run(tool, "-t", "mangle", "-I", "PREROUTING", "1", "-j", "MARK", "--set-mark", "0x123")
+	} else {
+		run("nft", "delete", "table", "inet", (&ipSourceObjects{cfg: d.cfg}).name())
+	}
+	if restored, checkErr := d.observe(ctx, true); checkErr != nil {
+		t.Fatal("reload", restored, checkErr)
 	}
 }

@@ -73,6 +73,7 @@ type Config struct {
 	// enumeration is incomplete. Nil selects the operating system.
 	InterfaceAddrs func() ([]netip.Addr, error)
 	// CheckInterval controls runtime readback. Zero selects one second.
+	// Live key renewal also triggers a check at least once a minute.
 	CheckInterval time.Duration
 	// Reserved excludes resources even when explicitly requested.
 	Reserved Reservations
@@ -88,7 +89,8 @@ type Config struct {
 	// LANMark is the separate socket mark for a mixed local and LAN plan.
 	// Zero selects a free bit automatically.
 	LANMark uint32
-	// Firewall records the selected packet filter for recovery. Leave empty for automatic selection.
+	// Firewall selects the LAN writer. Empty detects the active backend.
+	// Use "default", "-legacy" or "-nft" to pin the corresponding xtables tools.
 	Firewall string
 }
 
@@ -96,13 +98,13 @@ type Config struct {
 // either callback. StateDir may be empty until Open. Errors match ErrInvalid.
 func (c Config) Validate() error {
 	if c.AllowSource == nil {
-		return fmt.Errorf("%w: a source authorization policy is required", ErrInvalid)
+		return fmt.Errorf("%w: AllowSource is required", ErrInvalid)
 	}
 	if len(c.DedicatedTCP) == 0 && len(c.DedicatedUDP) == 0 && len(c.Forwarded) == 0 {
 		return fmt.Errorf("%w: endpoints are required", ErrInvalid)
 	}
 	if c.LANMark != 0 && (c.lanOnly() || len(c.Forwarded) == 0) {
-		return ErrInvalid
+		return fmt.Errorf("%w: LANMark requires both local and LAN endpoints", ErrInvalid)
 	}
 	return c.validateResources()
 }
@@ -111,19 +113,25 @@ func reservedTable(id uint32) bool { return id >= 252 && id <= 255 }
 
 func (c Config) validateResources() error {
 	if c.Firewall != "" && (!c.lanOnly() || c.Firewall != legacySuffix && c.Firewall != compatSuffix && c.Firewall != defaultSuffix) {
-		return ErrInvalid
+		return fmt.Errorf("%w: Firewall must select a supported LAN backend", ErrInvalid)
 	}
 	if c.CheckInterval < 0 {
-		return fmt.Errorf("%w: negative check interval", ErrInvalid)
+		return fmt.Errorf("%w: CheckInterval must be nonnegative", ErrInvalid)
 	}
 	if c.StateDir != "" && !filepath.IsAbs(c.StateDir) {
-		return fmt.Errorf("%w: state directory must be absolute", ErrInvalid)
+		return fmt.Errorf("%w: StateDir must be absolute", ErrInvalid)
 	}
-	if reservedTable(c.Table) || c.Priority >= mainPriority {
-		return fmt.Errorf("%w: a private routing table and priority before main are required", ErrInvalid)
+	if reservedTable(c.Table) {
+		return fmt.Errorf("%w: Table must be private", ErrInvalid)
 	}
-	if c.MarkBit&(c.MarkBit-1) != 0 || c.LANMark&(c.LANMark-1) != 0 || c.LANMark&c.MarkBit != 0 {
-		return fmt.Errorf("%w: reserve exactly one mark bit", ErrInvalid)
+	if c.Priority >= mainPriority {
+		return fmt.Errorf("%w: Priority must precede main", ErrInvalid)
+	}
+	if c.MarkBit&(c.MarkBit-1) != 0 {
+		return fmt.Errorf("%w: MarkBit must be a single bit", ErrInvalid)
+	}
+	if c.LANMark&(c.LANMark-1) != 0 || c.LANMark&c.MarkBit != 0 {
+		return fmt.Errorf("%w: LANMark must be a single bit distinct from MarkBit", ErrInvalid)
 	}
 	return c.validateLists()
 }
@@ -186,14 +194,17 @@ type sourceHost interface {
 	// check restores missing owned objects and rejects foreign conflicts.
 	check(ctx context.Context) (bool, error)
 	close(ctx context.Context) error
-	dial(ctx context.Context, source netip.Addr, target netip.AddrPort) (net.Conn, error)
+	dial(ctx context.Context, source netip.Addr, target netip.AddrPort, lan string) (net.Conn, error)
 }
 
 // Dialer owns the host claim, reverse routing and all dial sockets. Its methods
 // are safe for concurrent use. Use Open to obtain a live dialer and keep its pointer.
 type Dialer struct {
 	failed     map[endpoint]bool
-	targetsMu  sync.RWMutex
+	updates    chan struct{}
+	generation uint64
+	attempts   map[*attempt]struct{}
+	paused     error
 	guarded    atomic.Bool
 	cleanupErr error
 	fault      error
@@ -206,8 +217,16 @@ type Dialer struct {
 	doneOnce   sync.Once
 	mu         sync.Mutex
 	cleanupMu  sync.Mutex
+	inspection sync.Mutex
 	closed     bool
 }
+
+type lanKey struct {
+	endpoint
+	visitor netip.AddrPort
+}
+type flowKeys map[lanKey]time.Time
+type retireFlow func(flowKeys) error
 
 type sourceConn struct {
 	net.Conn
@@ -215,15 +234,16 @@ type sourceConn struct {
 	endpoint endpoint
 	lan      string
 	udp      []netip.AddrPort
-	retire   func() error
+	retire   retireFlow
 	once     sync.Once
 	err      error
 }
 
-func (c *sourceConn) Close() error {
+func (c *sourceConn) Close() error { return c.closeInto(nil) }
+func (c *sourceConn) closeInto(batch flowKeys) error {
 	c.once.Do(func() {
 		if c.retire != nil {
-			c.err = c.retire()
+			c.err = c.retire(batch)
 		} else {
 			c.err = c.Conn.Close()
 		}
@@ -280,6 +300,10 @@ func abort(c net.Conn) {
 }
 
 func (s *Dialer) stopLocked() {
+	clear(s.failed)
+	for a := range s.attempts {
+		a.cancel()
+	}
 	for c := range s.live {
 		abort(c.Conn)
 		delete(s.live, c)
@@ -289,35 +313,24 @@ func (s *Dialer) stopLocked() {
 // DialContext binds only the authorized client source address. The kernel chooses
 // the source port; forwarded sockets are bound to the LAN interface.
 func (s *Dialer) DialContext(ctx context.Context, source netip.Addr, target netip.AddrPort) (net.Conn, error) {
-	if err := s.begin(); err != nil {
-		return nil, err
-	}
-	defer s.pending.Done()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	s.targetsMu.RLock()
-	defer s.targetsMu.RUnlock()
-	return s.dialTCP(ctx, source, target, false)
-}
-
-func (s *Dialer) dialTCP(ctx context.Context, source netip.Addr, target netip.AddrPort, probe bool) (net.Conn, error) {
-	lan, forwarded := s.cfg.lan(tcpProtocol, target)
-	if _, err := s.cfg.admit(source, s.cfg.DedicatedTCP, forwarded, []netip.AddrPort{target}); err != nil {
-		return nil, err
-	}
-	if !probe && s.failedCheck(tcpProtocol, target) {
-		return nil, ErrNoReply
-	}
-	// Either caller cancellation or shutdown interrupts a pending dial.
-	dctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(s.scope.Context(), cancel) //nolint:contextcheck // A pending dial is tied to both its caller and the lifetime of this reservation.
-	defer func() { stop(); cancel() }()
-	c, err := s.host.dial(dctx, source, target)
+	a, dctx, err := s.startAttempt(ctx, tcpProtocol, []netip.AddrPort{target}, false)
 	if err != nil {
 		return nil, err
 	}
-	tracked, err := s.trackLAN(ctx, c, nil, lan, tcpProtocol, target)
+	defer s.endAttempt(a)
+	return s.dialTCP(dctx, source, a)
+}
+
+func (s *Dialer) dialTCP(ctx context.Context, source netip.Addr, a *attempt) (net.Conn, error) {
+	_, forwarded := a.cfg.lan(tcpProtocol, a.target)
+	if _, err := a.cfg.admit(source, a.cfg.DedicatedTCP, forwarded, a.targets); err != nil {
+		return nil, err
+	}
+	c, err := s.host.dial(ctx, source, a.target, a.lan)
+	if err != nil {
+		return nil, err
+	}
+	tracked, err := s.trackLAN(ctx, c, a)
 	if err != nil {
 		return nil, err
 	}
@@ -414,31 +427,38 @@ func Open(ctx context.Context, cfg Config) (*Dialer, error) { return open(ctx, c
 func Recover(ctx context.Context, stateDir string) error { return recoverState(ctx, stateDir) }
 
 type flowRegistry interface {
-	remember(ctx context.Context, conn net.Conn, proto string, target netip.AddrPort) (func() error, error)
+	remember(ctx context.Context, conn net.Conn, proto string, target netip.AddrPort) (retireFlow, error)
 }
 
-func (s *Dialer) trackLAN(ctx context.Context, c net.Conn, udp []netip.AddrPort, lan, proto string, target netip.AddrPort) (*sourceConn, error) {
-	var retire func() error
-	if lan != "" {
-		var err error
+func (s *Dialer) trackLAN(ctx context.Context, c net.Conn, a *attempt) (*sourceConn, error) {
+	tracked := &sourceConn{Conn: c, owner: s, endpoint: a.endpoint, lan: a.lan}
+	if a.protocol == udpProtocol {
+		tracked.udp = a.targets
+	}
+	if a.lan != "" {
 		registry, ok := s.host.(flowRegistry)
 		if !ok {
 			abort(c)
 			return nil, errors.ErrUnsupported
 		}
-		retire, err = registry.remember(ctx, c, proto, target)
+		retire, err := registry.remember(ctx, c, a.protocol, a.target)
 		if err != nil {
 			abort(c)
 			return nil, err
 		}
+		tracked.retire = retire
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil || s.closed || s.host == nil {
-		abort(c)
-		return nil, errors.Join(net.ErrClosed, s.fault)
+	err := s.validateAttempt(ctx, a)
+	if err == nil {
+		s.live[tracked] = struct{}{}
 	}
-	tracked := &sourceConn{Conn: c, owner: s, udp: udp, retire: retire, endpoint: endpoint{proto, target}, lan: lan}
-	s.live[tracked] = struct{}{}
+	s.mu.Unlock()
+	if err != nil {
+		if tcp, ok := c.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0)
+		}
+		return nil, errors.Join(err, tracked.Close())
+	}
 	return tracked, nil
 }

@@ -122,7 +122,7 @@ func (h *linuxSourceHost) loadJournal(b []byte) error {
 		return fmt.Errorf("%w: invalid UDP guard journal", ErrInvalid)
 	}
 	if j.Token == "" {
-		if !j.Preferred.valid() || j.Pending != 0 || j.Active || j.objects() != (sourceObjects{}) || (j.Namespace != "") != (j.Guard.Token != "") {
+		if j.Previous != nil || len(j.Positions) != 0 || !j.Preferred.valid() || j.Pending != 0 || j.Active || j.objects() != (sourceObjects{}) || (j.Namespace != "") != (j.Guard.Token != "") {
 			return fmt.Errorf("%w: invalid preference journal", ErrInvalid)
 		}
 		h.state = j
@@ -131,8 +131,15 @@ func (h *linuxSourceHost) loadJournal(b []byte) error {
 	if !j.Config.resources().valid() || j.Config.StateDir != h.dir || j.Config.validateResources() != nil || !validToken(j.Token) || j.Pending < 0 || j.Pending > len(sourceObjects{}) {
 		return fmt.Errorf("%w: invalid owner journal", ErrInvalid)
 	}
+	p := j.plan(nil)
+	if !p.validPositions() || p.previous != nil && (!p.previous.validPositions() || p.previous.cfg.validateResources() != nil) {
+		return ErrInvalid
+	}
 	h.setState(j)
 	for i, snapshot := range j.objects() {
+		if snapshot != "" && p.previous != nil && p.previous.owns(i, snapshot) {
+			continue
+		}
 		if snapshot != "" && (!j.wants(i) || !h.driver.owns(i, snapshot)) {
 			return fmt.Errorf("%w: invalid owned object in journal", ErrInvalid)
 		}
@@ -153,7 +160,7 @@ func validBootID(s string) bool {
 }
 
 func (r Resources) valid() bool {
-	return r.Table != 0 && !reservedTable(r.Table) && r.Priority > 0 && r.Priority < mainPriority && r.MarkBit != 0 && r.MarkBit&(r.MarkBit-1) == 0
+	return r.LANMark&(r.LANMark-1) == 0 && r.LANMark&r.MarkBit == 0 && r.Table != 0 && !reservedTable(r.Table) && r.Priority > 0 && r.Priority < mainPriority && r.MarkBit != 0 && r.MarkBit&(r.MarkBit-1) == 0
 }
 
 func validToken(s string) bool {

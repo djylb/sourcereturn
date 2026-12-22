@@ -61,7 +61,7 @@ func TestJournalIdentity(t *testing.T) {
 			if !errors.Is(e, tc.want) {
 				t.Fatal(e)
 			}
-			content, e := os.ReadFile(file) //nolint:gosec // The journal is a fixture under t.TempDir.
+			content, e := h.files.ReadFile(returnJournal)
 			if tc.want == nil {
 				if status, err := InspectCleanup(dir); err != nil || status.Pending || status.Resources != j.Config.resources() {
 					t.Fatal(status, err)

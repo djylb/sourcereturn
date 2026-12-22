@@ -95,7 +95,7 @@ type socketHost struct {
 
 func (*socketHost) check(_ context.Context) (bool, error) { return false, nil }
 func (h *socketHost) close(_ context.Context) error       { h.closed = true; return nil }
-func (h *socketHost) dial(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+func (h *socketHost) dial(ctx context.Context, _ netip.Addr, _ netip.AddrPort, _ string) (net.Conn, error) {
 	if h.peer == nil {
 		c, peer := net.Pipe()
 		h.peer = peer

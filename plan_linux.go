@@ -32,9 +32,11 @@ const (
 )
 
 type ipSourceObjects struct {
-	keys  map[lanKey]time.Time
-	cfg   Config
-	token string
+	previous *ipSourceObjects
+	indices  map[string]int
+	keys     map[lanKey]time.Time
+	cfg      Config
+	token    string
 }
 
 func (p *ipSourceObjects) name() string {
@@ -314,6 +316,9 @@ func (p *ipSourceObjects) owns(i int, snapshot string) bool {
 		}
 		return p.ownsNFT(snapshot)
 	}
+	return p.ownsRows(i, snapshot, false)
+}
+func (p *ipSourceObjects) ownsRows(i int, snapshot string, subset bool) bool {
 	names := p.interfaces(i)
 	for line := range strings.Lines(snapshot) {
 		found := slices.IndexFunc(names, func(name string) bool { return p.ownsRow(i, line, name) })
@@ -322,7 +327,7 @@ func (p *ipSourceObjects) owns(i int, snapshot string) bool {
 		}
 		names = slices.Delete(names, found, found+1)
 	}
-	return len(names) == 0
+	return subset || len(names) == 0
 }
 
 func (p *ipSourceObjects) ownsRow(i int, snapshot, name string) bool {
@@ -627,7 +632,7 @@ func (p *ipSourceObjects) readNFT(raw string, now *sourceInspection) {
 		now.used.firewall(p.cfg, line, fmt.Sprintf("nft table %s chain %s handle %d", table, chain, handle), false)
 	}
 	if p.cfg.Table != 0 && now.conflict == nil {
-		now.conflict = errors.Join(now.used.markError(p.cfg.MarkBit), now.used.targetConflict(p.cfg))
+		now.conflict = errors.Join(now.used.markError(p.cfg.MarkBit), now.used.markError(p.cfg.LANMark), now.used.targetConflict(p.cfg))
 	}
 	now.objects[returnNFT] = own.String()
 	now.guard = guard.String()

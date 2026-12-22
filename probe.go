@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"time"
 )
 
 // Probe describes a safe, protocol-specific round trip. Exchange must
@@ -48,58 +49,66 @@ func (c *proofConn) Read(b []byte) (int, error) {
 }
 
 // CheckReturn uses the ordinary admission and data path. Supply a deadline.
-// A failed check fences only this protocol and endpoint until a successful
+// A response timeout after a write or an explicit ErrNoReply from Exchange
+// fences only this protocol and endpoint until a successful
 // check. It never replays an application request or changes existing flows.
 func (s *Dialer) CheckReturn(ctx context.Context, p Probe) error {
 	end, ok := ctx.Deadline()
 	if !ok || p.Exchange == nil || p.Protocol != tcpProtocol && p.Protocol != udpProtocol {
 		return ErrInvalid
 	}
-	if err := s.begin(); err != nil {
+	a, dctx, err := s.startAttempt(ctx, p.Protocol, []netip.AddrPort{p.Target}, true)
+	if err != nil {
 		return err
 	}
-	defer s.pending.Done()
-	s.targetsMu.RLock()
-	defer s.targetsMu.RUnlock()
-	if lan, _ := s.cfg.lan(p.Protocol, p.Target); lan == "" {
-		return ErrDenied
-	}
-	key := endpoint{p.Protocol, p.Target}
+	defer s.endAttempt(a)
 	var c net.Conn
-	var err error
 	if p.Protocol == tcpProtocol {
-		c, err = s.dialTCP(ctx, p.Visitor.Addr(), p.Target, true)
+		c, err = s.dialTCP(dctx, p.Visitor.Addr(), a)
 	} else {
-		c, err = s.dialUDP(ctx, p.Visitor, []netip.AddrPort{p.Target}, true)
+		c, err = s.dialUDP(dctx, p.Visitor, a)
 	}
-	if err == nil {
-		proof := &proofConn{Conn: c}
-		if err = c.SetDeadline(end); err == nil {
-			err = p.Exchange(ctx, proof)
-		}
-		if err == nil && !proof.received.Load() {
-			err = ErrNoReply
-		}
-		err = errors.Join(err, c.Close())
+	if err != nil {
+		return err
 	}
-	if errors.Is(err, ErrDenied) || errors.Is(err, ErrPortInUse) || errors.Is(err, context.Canceled) {
+	err = p.exchange(dctx, c, end)
+	if err != nil && !errors.Is(err, ErrNoReply) {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed || errors.Is(dctx.Err(), context.Canceled) || !a.allowed(s.cfg.targets()) {
+		return errors.Join(ErrDenied, err)
+	}
 	if err == nil {
-		delete(s.failed, key)
+		delete(s.failed, a.endpoint)
 		return nil
 	}
 	if s.failed == nil {
 		s.failed = make(map[endpoint]bool)
 	}
-	s.failed[key] = true
+	s.failed[a.endpoint] = true
 	return &CheckError{Reason: ErrNoReply, Object: fmt.Sprintf("%s %s", p.Protocol, p.Target), Err: err}
 }
 
-func (s *Dialer) failedCheck(proto string, target netip.AddrPort) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.failed[endpoint{proto, target}]
+func (p Probe) exchange(ctx context.Context, c net.Conn, end time.Time) error {
+	if err := c.SetDeadline(end); err != nil {
+		return errors.Join(err, c.Close())
+	}
+	proof := &proofConn{Conn: c}
+	err := p.Exchange(ctx, proof)
+	if closeErr := c.Close(); closeErr != nil {
+		return errors.Join(closeErr, err)
+	}
+	if err == nil && !proof.wrote.Load() {
+		return ErrInvalid
+	}
+	if err == nil && !proof.received.Load() {
+		return ErrNoReply
+	}
+	var ne net.Error
+	if proof.wrote.Load() && !proof.received.Load() && errors.As(err, &ne) && ne.Timeout() {
+		return errors.Join(ErrNoReply, err)
+	}
+	return err
 }

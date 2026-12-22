@@ -34,8 +34,8 @@ func configureUDP(fd int, v6 bool, bit uint32, lan string) error {
 	return syscall.SetsockoptInt(fd, level, recvErr, 1)
 }
 
-func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, targets []netip.AddrPort, addrs []netip.Addr) (UDPFlow, error) {
-	lan, _ := s.cfg.lan(udpProtocol, targets[0])
+func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, a *attempt, addrs []netip.Addr) (UDPFlow, error) {
+	lan, targets := a.lan, a.targets
 	for _, target := range targets {
 		if err := checkPath(ctx, visitor.Addr(), target, udpProtocol, s.Resources(), lan); err != nil {
 			return nil, err
@@ -52,7 +52,7 @@ func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, targets []
 	}
 	control := func(_, _ string, raw syscall.RawConn) error {
 		var sockErr error
-		e := raw.Control(func(fd uintptr) { sockErr = configureUDP(int(fd), v6, s.cfg.resources().socketMark(lan), lan) })
+		e := raw.Control(func(fd uintptr) { sockErr = configureUDP(int(fd), v6, a.cfg.resources().socketMark(lan), lan) })
 		return errors.Join(e, sockErr)
 	}
 	// A connected socket can capture a destination-translated reply in
@@ -71,7 +71,7 @@ func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, targets []
 		_ = pc.Close()
 		return nil, ErrInvalid
 	}
-	tracked, err := s.trackLAN(ctx, socket, slices.Clone(targets), lan, udpProtocol, targets[0])
+	tracked, err := s.trackLAN(ctx, socket, a)
 	if err != nil {
 		return nil, err
 	}
@@ -176,15 +176,20 @@ func (s *Dialer) setTargets(ctx context.Context, t Targets) error {
 	s.guarded.Store(h.state.Guard.Token != "")
 	h.mu.Unlock()
 	if pending {
-		return errors.Join(err, s.applyTargets(Targets{}))
+		return errors.Join(err, s.applyTargets(ctx, Targets{}))
 	}
 	if err != nil {
 		return err
 	}
-	return s.applyTargets(t)
+	return s.applyTargets(ctx, t)
 }
 
 func (h *linuxSourceHost) authorizeTargets(ctx context.Context, t Targets) error {
+	if h.state.Previous != nil {
+		if err := h.resumeGrowth(ctx); err != nil {
+			return err
+		}
+	}
 	if h.state.Next != nil {
 		return ErrCleanupRequired
 	}
@@ -193,14 +198,20 @@ func (h *linuxSourceHost) authorizeTargets(ctx context.Context, t Targets) error
 	if err := requested.validateResources(); err != nil {
 		return err
 	}
+	grow := false
 	for _, g := range requested.groups() {
 		if !g.lan && g.protocol == udpProtocol {
 			continue
 		}
 		for _, ap := range g.targets {
 			if !c.targets().allows(g.protocol, ap, g.device) {
-				return ErrDenied
+				grow = true
 			}
+		}
+	}
+	if grow {
+		if err := h.grow(ctx, t); err != nil {
+			return err
 		}
 	}
 	if slices.Equal(t.DedicatedUDP, c.DedicatedUDP) {
@@ -218,7 +229,8 @@ func (h *linuxSourceHost) replaceUDP(ctx context.Context, targets []netip.AddrPo
 	if err := c.validateResources(); err != nil {
 		return err
 	}
-	plan := ipSourceObjects{cfg: c, token: h.state.Token}
+	plan := h.plan()
+	plan.cfg = c
 	now, err := plan.inspect(ctx)
 	if err != nil {
 		return err
@@ -249,22 +261,21 @@ func (h *linuxSourceHost) replaceUDP(ctx context.Context, targets []netip.AddrPo
 	return h.updateNFT(ctx, now, &udpChange{Guard: g, Targets: targets, Live: true})
 }
 
-func (c Config) targets() Targets { return Targets{c.DedicatedTCP, c.DedicatedUDP, c.Forwarded} }
-
-func (t Targets) allows(proto string, target netip.AddrPort, lan string) bool {
-	if lan != "" {
-		device, _ := (Config{Forwarded: t.Forwarded}).lan(proto, target)
-		return device == lan
-	}
-	if proto == udpProtocol {
-		return slices.Contains(t.DedicatedUDP, target)
-	}
-	return slices.Contains(t.DedicatedTCP, target)
-}
-
-func (s *Dialer) applyTargets(t Targets) error {
-	s.cfg.DedicatedTCP, s.cfg.DedicatedUDP, s.cfg.Forwarded = t.DedicatedTCP, t.DedicatedUDP, t.Forwarded
+func (s *Dialer) applyTargets(ctx context.Context, t Targets) error {
 	s.mu.Lock()
+	for a := range s.attempts {
+		if !a.allowed(t) {
+			a.cancel()
+		}
+	}
+	for key := range s.failed {
+		lan, _ := s.cfg.lan(key.protocol, key.target)
+		if !t.allows(key.protocol, key.target, lan) {
+			delete(s.failed, key)
+		}
+	}
+	s.generation++
+	s.cfg.DedicatedTCP, s.cfg.DedicatedUDP, s.cfg.Forwarded = t.DedicatedTCP, t.DedicatedUDP, t.Forwarded
 	var removed []*sourceConn
 	for c := range s.live {
 		if !t.allows(c.endpoint.protocol, c.endpoint.target, c.lan) || slices.ContainsFunc(c.udp, func(ap netip.AddrPort) bool { return !t.allows(udpProtocol, ap, c.lan) }) {
@@ -273,13 +284,19 @@ func (s *Dialer) applyTargets(t Targets) error {
 		}
 	}
 	s.mu.Unlock()
+	batch := make(flowKeys)
 	var errs []error
 	for _, c := range removed {
 		if tcp, ok := c.Conn.(interface{ SetLinger(seconds int) error }); ok {
 			_ = tcp.SetLinger(0)
 		}
-		if err := c.Close(); err != nil {
+		if err := c.closeInto(batch); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if len(batch) > 0 {
+		if h, ok := s.host.(*linuxSourceHost); ok {
+			errs = append(errs, h.retireBatch(context.WithoutCancel(ctx), batch))
 		}
 	}
 	return errors.Join(errs...)

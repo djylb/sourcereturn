@@ -28,7 +28,7 @@ func TestChoiceAndProof(t *testing.T) {
 	u.firewall(Config{}, "ct mark set ct mark | 0x4", "nft", false)
 	u.firewall(Config{}, "-j CONNMARK --restore-mark --ctmask 8 --nfmask 16", "legacy", true)
 	u.useMask(32, "conntrack")
-	want := Resources{Table: 4, Priority: 3, MarkBit: 64}
+	want := Resources{Table: 100000, Priority: 3, MarkBit: 64}
 	got, err := u.choose(Config{}, Resources{})
 	if err != nil || got != want {
 		t.Fatal(got, err)

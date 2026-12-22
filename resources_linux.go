@@ -190,7 +190,12 @@ func (u *inventory) selectID(reason ReasonError, explicit, last uint32) (uint32,
 	if free(last) {
 		return last, nil
 	}
-	for id := uint32(1); id != 0 && id <= limit; id++ {
+	start := uint32(1)
+	if reason == ErrTableInUse {
+		const firstPrivateTable = 100000
+		start = firstPrivateTable
+	}
+	for id := start; id != 0 && id <= limit; id++ {
 		if free(id) {
 			return id, nil
 		}
@@ -210,6 +215,11 @@ func (u *inventory) choose(c Config, last Resources) (Resources, error) {
 	if r.Priority, err = u.selectID(ErrPriorityInUse, c.Priority, last.Priority); err != nil {
 		return r, err
 	}
+	if c.LANMark != 0 {
+		if err = u.markError(c.LANMark); err != nil {
+			return r, err
+		}
+	}
 	if c.lanOnly() && c.MarkBit == 0 && (last.MarkBit == 0 || u.markError(last.MarkBit) != nil) {
 		for i := len(u.marks) - 1; i >= 0; i-- {
 			if u.marks[i] == "" {
@@ -218,7 +228,7 @@ func (u *inventory) choose(c Config, last Resources) (Resources, error) {
 		}
 	}
 	r.MarkBit, err = u.selectMark(c.MarkBit, last.MarkBit)
-	if err == nil && len(c.Forwarded) > 0 && !c.lanOnly() {
+	if err == nil && len(c.Forwarded) > 0 && (!c.lanOnly() || c.LANMark != 0) {
 		// A reverse lookup on marked LAN input has iif lo. Its mark
 		// must not match the local service rule, even with strict RPF.
 		copyUsed := *u

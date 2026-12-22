@@ -20,6 +20,7 @@ import (
 
 	"github.com/djylb/cfgfile/statefile"
 	"github.com/djylb/lifecycle"
+	"golang.org/x/sys/unix"
 )
 
 const claimName = "@sourcereturn"
@@ -29,8 +30,10 @@ const commandTimeout = 4 * time.Second
 type linuxSourceHost struct {
 	mu      sync.Mutex
 	repairs [repairLimit]time.Time
+	refresh time.Time
+	epoch   uint64
 	returnObjects
-	forwarded  []Forwarded
+
 	keys       map[lanKey]time.Time
 	routing    Resources // immutable while TCP dials run concurrently with UDP updates
 	files      journalFiles
@@ -135,7 +138,11 @@ func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 	c.Table, c.Priority, c.MarkBit = report.Resources.Table, report.Resources.Priority, report.Resources.MarkBit
 	c.Reserved = Reservations{}
 	h.setState(sourceJournal{Config: c, Token: newToken(), Namespace: ns, Guard: h.state.Guard})
-	if _, err = h.install(ctx); err == nil {
+	_, err = h.install(ctx)
+	if temporary(err) {
+		err = bounded(ctx, func(ctx context.Context) error { _, e := h.install(ctx); return e })
+	}
+	if err == nil {
 		_, err = h.ensureGuard(ctx)
 	}
 	if err == nil {
@@ -151,7 +158,7 @@ func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 		return nil, errors.Join(err, h.cleanup(cctx))
 	}
 	h.routing = c.resources()
-	h.forwarded = c.Forwarded
+
 	keep = true
 	return h, nil
 }
@@ -195,7 +202,7 @@ func recoverDir(ctx context.Context, stateDir string, remove bool) error {
 }
 
 func (h *linuxSourceHost) plan() *ipSourceObjects {
-	return &ipSourceObjects{cfg: h.state.Config, token: h.state.Token, keys: h.keys}
+	return h.state.plan(h.keys)
 }
 
 func (h *linuxSourceHost) setState(j sourceJournal) {
@@ -207,27 +214,62 @@ func (h *linuxSourceHost) setState(j sourceJournal) {
 }
 
 func (h *linuxSourceHost) check(ctx context.Context) (bool, error) {
+	return h.inspectLive(ctx, true, time.Now())
+}
+
+func (h *linuxSourceHost) inspectLive(ctx context.Context, repair bool, now time.Time) (bool, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.release == nil {
+		h.mu.Unlock()
 		return false, net.ErrClosed
 	}
 	if h.state.Next != nil {
-		return false, ErrCleanupRequired
+		if _, err := h.resolveNFT(ctx); err != nil {
+			h.mu.Unlock()
+			return false, err
+		}
 	}
-	current, err := h.driver.inspect(ctx)
+	if h.state.Previous != nil {
+		if err := h.resumeGrowth(ctx); err != nil {
+			h.mu.Unlock()
+			return false, err
+		}
+	}
+	driver, cfg, epoch := h.driver, h.state.Config, h.epoch
+	h.mu.Unlock()
+	// Inspection reads the immutable plan only. Admissions and closes
+	// may update the live keys while the system tools run.
+	current, err := driver.inspect(ctx)
+	if err == nil {
+		err = h.checkConfig(ctx, cfg, true, nil)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if driver != h.driver || epoch != h.epoch || h.release == nil {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	if err = h.checkConfig(ctx, h.state.Config, true, nil); err != nil {
+	fixed, err := h.repair(ctx, current, repair, now)
+	if err != nil {
 		return false, err
 	}
 	for k, end := range h.keys {
-		if !end.IsZero() && time.Now().After(end) {
+		if !end.IsZero() && !now.Before(end) {
 			delete(h.keys, k)
 		}
 	}
-	return h.repair(ctx, current)
+	if !now.Before(h.refresh) {
+		if err = h.plan().elements(ctx, h.keys); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return fixed, errMissing
+			}
+			return fixed, err
+		}
+		h.refresh = now.Add(refreshInterval)
+	}
+	return fixed, nil
 }
 
 func (h *linuxSourceHost) cleanup(ctx context.Context) error {
@@ -279,7 +321,11 @@ func (h *linuxSourceHost) close(ctx context.Context) error {
 func returnCommand(ctx context.Context, stdin, name string, args ...string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, name, args...) //nolint:gosec // Call sites select a fixed administration tool and pass arguments without a shell.
+	cmd := adminCommand(cctx, name)
+	if cmd == nil {
+		return "", ErrInvalid
+	}
+	cmd.Args = append(cmd.Args, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.Stdin = strings.NewReader(stdin)
 	b, err := cmd.Output()
@@ -333,7 +379,7 @@ func checkRPF() error {
 
 	var rpf int
 	for _, name := range []string{"all", "lo"} {
-		v, e := os.ReadFile("/proc/sys/net/ipv4/conf/" + name + "/rp_filter") //nolint:gosec // Only the all and lo sysctls are inspected.
+		v, e := fs.ReadFile(os.DirFS("/proc/sys/net/ipv4/conf"), name+"/rp_filter")
 		if e != nil {
 			return e
 		}
@@ -366,7 +412,7 @@ func (u *inventory) tableNames() error {
 		}
 	}
 	for _, p := range paths {
-		b, e := os.ReadFile(p) //nolint:gosec // Paths come exclusively from the system routing table directories.
+		b, e := fs.ReadFile(os.DirFS("/"), strings.TrimPrefix(p, "/"))
 		if errors.Is(e, fs.ErrNotExist) {
 			continue
 		}
@@ -396,4 +442,38 @@ func cloneLAN(list []Forwarded) []Forwarded {
 		out[i].UDP = slices.Clone(f.UDP)
 	}
 	return out
+}
+
+// Use a closed list of executable names. Each variant needs its own
+// argv[0] because a distribution may use one multicall binary.
+func adminCommand(ctx context.Context, name string) *exec.Cmd {
+	switch name {
+	case "nft":
+		return exec.CommandContext(ctx, "nft")
+	case "iptables-save":
+		return exec.CommandContext(ctx, "iptables-save")
+	case "iptables-restore":
+		return exec.CommandContext(ctx, "iptables-restore")
+	case "iptables-legacy-save":
+		return exec.CommandContext(ctx, "iptables-legacy-save")
+	case "iptables-legacy-restore":
+		return exec.CommandContext(ctx, "iptables-legacy-restore")
+	case "iptables-nft-save":
+		return exec.CommandContext(ctx, "iptables-nft-save")
+	case "iptables-nft-restore":
+		return exec.CommandContext(ctx, "iptables-nft-restore")
+	case "ip6tables-save":
+		return exec.CommandContext(ctx, "ip6tables-save")
+	case "ip6tables-restore":
+		return exec.CommandContext(ctx, "ip6tables-restore")
+	case "ip6tables-legacy-save":
+		return exec.CommandContext(ctx, "ip6tables-legacy-save")
+	case "ip6tables-legacy-restore":
+		return exec.CommandContext(ctx, "ip6tables-legacy-restore")
+	case "ip6tables-nft-save":
+		return exec.CommandContext(ctx, "ip6tables-nft-save")
+	case "ip6tables-nft-restore":
+		return exec.CommandContext(ctx, "ip6tables-nft-restore")
+	}
+	return nil
 }

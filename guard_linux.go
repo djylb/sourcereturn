@@ -119,7 +119,7 @@ func (j *sourceJournal) batch(now sourceInspection, next *udpChange) (string, er
 		if e != nil {
 			return "", e
 		}
-		plan := ipSourceObjects{cfg: j.Config, token: j.Token}
+		plan := j.plan(nil)
 		plan.cfg.DedicatedUDP = next.Targets
 		script += remove + plan.nftScript()
 	}
@@ -167,7 +167,8 @@ func (h *linuxSourceHost) resolveNFT(ctx context.Context) (bool, error) {
 	if next == nil {
 		return false, nil
 	}
-	plan := ipSourceObjects{cfg: j.Config, token: j.Token}
+	plan := j.plan(nil)
+	plan.cfg.Firewall = ""
 	var now sourceInspection
 	if err := plan.inspectNFT(ctx, &now); err != nil {
 		return false, err

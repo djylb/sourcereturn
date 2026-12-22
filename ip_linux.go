@@ -5,6 +5,7 @@ package sourcereturn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -27,6 +28,14 @@ func (p *ipSourceObjects) inspect(ctx context.Context) (sourceInspection, error)
 					return now, err
 				}
 			}
+		}
+	}
+	for i := range now.partialLAN {
+		index := i + returnLAN
+		rows := now.objects[index]
+		if rows != "" && !p.owns(index, rows) && p.ownsRows(index, rows, true) {
+			now.partialLAN[i] = rows
+			now.objects[index] = ""
 		}
 	}
 	if err := p.inspectNFT(ctx, &now); err != nil {
@@ -105,7 +114,13 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 
 func (p *ipSourceObjects) inspectNFT(ctx context.Context, now *sourceInspection) error {
 	if p.cfg.Firewall != "" {
-		return p.xtAction(ctx, "", now)
+		err := p.xtAction(ctx, "", now)
+		if errors.Is(err, ErrOwnerConflict) {
+			now.partial = true
+			now.conflict = err
+			return nil
+		}
+		return err
 	}
 	// -s omits dynamic counters and -a includes kernel handles so a
 	// delete/recreate with identical rule text is still distinguishable.

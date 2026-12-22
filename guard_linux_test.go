@@ -39,7 +39,7 @@ func testLiveGuard(ctx context.Context, t *testing.T, c Config, run func(string,
 	}
 	testLivePorts(ctx, t, d, targets)
 	run("nft", "delete", "table", "inet", guardName)
-	if fixed, e := d.host.check(ctx); e != nil {
+	if fixed, e := d.observe(ctx, true); e != nil {
 		t.Fatal("repair", fixed, e)
 	}
 	// A reload may also land between the last monitor tick and Close.
@@ -178,7 +178,7 @@ func testGuardForwarding(ctx context.Context, t *testing.T, pid string, run func
 // proves that both the forwarded request and its ICMP reply passed the guard.
 func TestForwardedUDP(t *testing.T) {
 	if os.Getenv("SOURCERETURN_FORWARD") != "1" {
-		return
+		t.Skip("requires the namespace peer environment")
 	}
 	for i, src := range []string{clientIPv4, clientIPv6} {
 		local := net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr(src), wildcardPort))
@@ -238,6 +238,11 @@ func checkAdoptedGuard(ctx context.Context, t *testing.T, dir string) {
 	plan := ipSourceObjects{}
 	if err := plan.inspectNFT(ctx, &before); err != nil || before.guard == "" {
 		t.Fatal("missing guard after crash", err)
+	}
+	xt := lanConfig(dir)
+	xt.Firewall = legacySuffix
+	if _, err := Open(ctx, xt); !errors.Is(err, ErrTargetConflict) {
+		t.Fatal("retained guard", err)
 	}
 	c := systemConfig(dir)
 	c.DedicatedUDP = c.DedicatedTCP

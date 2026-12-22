@@ -265,7 +265,7 @@ func testConflictRevokes(ctx context.Context, t *testing.T, cfg Config, run func
 	defer checkClose(t, d, nil)
 	run("ip", "-6", "route", "flush", "table", "10001")
 	// Check through the same serialized readback used by the monitor.
-	if _, err = d.host.check(ctx); err != nil {
+	if _, err = d.observe(ctx, true); err != nil {
 		t.Fatal("restore route", err)
 	}
 	c, err := d.DialContext(ctx, netip.MustParseAddr(clientIPv6), target)
@@ -439,7 +439,7 @@ func systemConfig(dir string) Config {
 func TestClientReply(t *testing.T) {
 	dest := os.Getenv("SOURCERETURN_CLIENT")
 	if dest == "" {
-		return
+		t.Skip("requires the namespace peer environment")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -647,7 +647,7 @@ func testChangedRoutes(ctx context.Context, t *testing.T, c Config, run func(str
 		run("ip", family, "route", "del", "blackhole", src)
 		run("ip", family, "route", "flush", "table", "10001")
 		denied()
-		if _, err = d.host.check(ctx); err != nil {
+		if _, err = d.observe(ctx, true); err != nil {
 			t.Fatal(err)
 		}
 	}

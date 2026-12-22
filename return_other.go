@@ -55,7 +55,7 @@ func inspectCleanup(stateDir string) (CleanupStatus, error) {
 	return CleanupStatus{Pending: true}, errors.Join(errors.ErrUnsupported, err)
 }
 
-func (*Dialer) openUDP(_ context.Context, _ netip.AddrPort, _ []netip.AddrPort, _ []netip.Addr) (UDPFlow, error) {
+func (*Dialer) openUDP(_ context.Context, _ netip.AddrPort, _ *attempt, _ []netip.Addr) (UDPFlow, error) {
 	return nil, errors.ErrUnsupported
 }
 

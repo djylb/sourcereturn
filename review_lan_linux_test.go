@@ -53,19 +53,10 @@ func testLANReview(t *testing.T, ns string) {
 	enableWAN(run)
 	cfg := lanConfig(t.TempDir())
 	sources := []netip.Addr{netip.MustParseAddr(clientIPv4), netip.MustParseAddr(clientIPv6)}
-	openTest := func(t *testing.T, c Config) *Dialer {
-		t.Helper()
-		d, err := Open(ctx, c)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { checkClose(t, d, nil) })
-		return d
-	}
 	reserveSecondLAN(run, &cfg)
 	for i, src := range sources {
 		t.Run("late"+src.String(), func(t *testing.T) {
-			d := openTest(t, cfg)
+			d := openTest(ctx, t, cfg)
 			testForwardedFamily(ctx, t, d, run, ns, pid, i, src)
 			out := run("nft", "list", "chain", "inet", "foreign", "leak")
 			if state := run("nsenter", "-t", pid, "-n", "--", "ss", "-tan", "state", "last-ack"); strings.Contains(state, ":9000") {
@@ -76,27 +67,28 @@ func testLANReview(t *testing.T, ns string) {
 			}
 		})
 		t.Run("errors"+src.String(), func(t *testing.T) {
-			d := openTest(t, cfg)
+			d := openTest(ctx, t, cfg)
 			testLANError(ctx, t, d, src, cfg.Forwarded[0].UDP[i])
 		})
 	}
 	t.Run("mixed", func(t *testing.T) {
 		c := cfg
 		c.DedicatedTCP = []netip.AddrPort{netip.MustParseAddrPort("198.51.100.1:6000")}
-		d := openTest(t, c)
+		d := openTest(ctx, t, c)
 		testForwardedFamily(ctx, t, d, run, ns, pid, 0, sources[0])
 	})
 	t.Run("down", func(t *testing.T) {
-		d := openTest(t, cfg)
+		d := openTest(ctx, t, cfg)
 		run("ip", "link", "set", "lan0", "down")
-		if _, err := d.host.check(ctx); err != nil {
+		if _, err := d.observe(ctx, true); err != nil {
 			t.Error(err)
 		}
 		run("ip", "link", "set", "lan0", "up")
 		run("ip", "-6", "addr", "replace", "2001:db8:1::1/64", "dev", "lan0", "nodad")
 	})
+	t.Run("partial", func(t *testing.T) { testPartialLAN(ctx, t, openTest(ctx, t, cfg), run) })
 	t.Run("remove", func(t *testing.T) {
-		d := openTest(t, cfg)
+		d := openTest(ctx, t, cfg)
 		run("ip", "link", "del", "lan0")
 		checkClose(t, d, nil)
 		run("ip", "link", "add", "lan0", "type", "dummy")
@@ -159,7 +151,8 @@ func exerciseUpdate(ctx context.Context, t *testing.T, d *Dialer, visitor, targe
 		}
 	}
 	probe := Probe{Protocol: udpProtocol, Visitor: netip.AddrPortFrom(visitor.Addr(), 44000), Target: target,
-		Exchange: func(context.Context, net.Conn) error { return nil }}
+		Exchange: func(context.Context, net.Conn) error { return ErrNoReply }}
+	testProbeCallback(ctx, t, d, probe)
 	if err := d.CheckReturn(ctx, probe); !errors.Is(err, ErrNoReply) {
 		t.Fatal(err)
 	}
@@ -183,4 +176,13 @@ func reserveSecondLAN(run func(string, ...string) string, cfg *Config) {
 	run("ip", "link", "set", "lan1", "up")
 	run("ip", "addr", "add", "198.18.1.1/24", "dev", "lan1")
 	cfg.Forwarded = append(cfg.Forwarded, Forwarded{Interface: "lan1", UDP: []netip.AddrPort{netip.MustParseAddrPort("198.18.1.2:9000")}})
+}
+func openTest(ctx context.Context, t *testing.T, c Config) *Dialer {
+	t.Helper()
+	d, err := Open(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { checkClose(t, d, nil) })
+	return d
 }

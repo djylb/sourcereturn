@@ -4,6 +4,7 @@ package sourcereturn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -150,7 +151,28 @@ func (p *ipSourceObjects) xtPlan(v6 bool) []xtChain {
 	return chains
 }
 
-type chainState struct{ present, jump, first, empty bool }
+type chainState struct {
+	previous                    []string
+	present, jump, first, empty bool
+}
+
+func (p *ipSourceObjects) inspectChain(raw string, c *xtChain, v6 bool, i int, op string) (chainState, error) {
+	s, err := c.inspect(raw)
+	if err == nil || p.previous == nil {
+		return s, err
+	}
+	old := p.previous.xtPlan(v6)[i]
+	s, err = old.inspect(raw)
+	if err == nil {
+		if op == xtDelete {
+			*c = old
+		} else {
+			s.previous = old.rules
+			s.empty = true
+		}
+	}
+	return s, err
+}
 
 func (c xtChain) inspect(raw string) (chainState, error) {
 	var found chainState
@@ -184,7 +206,7 @@ func (c xtChain) inspect(raw string) (chainState, error) {
 			}
 		}
 	}
-	found.empty = found.present && !found.jump && len(rules) == 0 && len(c.rules) > 0
+	found.empty = found.present && len(rules) == 0 && len(c.rules) > 0
 	if found.present && !found.empty && !slices.Equal(rules, c.rules) {
 		return found, conflict(ErrOwnerConflict, c.name+" contents")
 	}
@@ -209,6 +231,9 @@ func (c xtChain) render(b *strings.Builder, s chainState, remove bool) {
 	if !s.present {
 		fmt.Fprintf(b, "-N %s\n", c.name)
 	}
+	for _, r := range s.previous {
+		fmt.Fprintf(b, "-D %s %s\n", c.name, r)
+	}
 	if !s.present || s.empty {
 		for _, r := range c.rules {
 			fmt.Fprintf(b, "-A %s %s\n", c.name, r)
@@ -227,31 +252,30 @@ func (p *ipSourceObjects) xtFamily(ctx context.Context, v6 bool, op string, u *i
 	if err != nil {
 		return 0, err
 	}
-	if u != nil {
-		for line := range strings.Lines(raw) {
-			if p.token == "" || !strings.Contains(line, p.token[:16]) {
-				u.firewall(p.cfg, line, tool, true)
-			}
-		}
-	}
+	p.scanXT(raw, tool, u)
 	if p.token == "" {
 		return 0, nil
 	}
 	state := 0
+	var disputed error
 	var script strings.Builder
 	var table string
-	for _, c := range p.xtPlan(v6) {
-		s, e := c.inspect(raw)
+	for i, c := range p.xtPlan(v6) {
+		s, e := p.inspectChain(raw, &c, v6, i, op)
 		if e != nil {
-			return 0, e
+			if op != xtDelete {
+				return 0, e
+			}
+			disputed = errors.Join(disputed, e)
+			continue
 		}
 		if s.present {
 			state++
 		}
-		if s.first {
+		if s.first && !s.empty {
 			state++
 		}
-		if op == "" || op == xtAdd && s.first || op == xtDelete && !s.present {
+		if op == "" || op == xtAdd && s.first && !s.empty || op == xtDelete && !s.present {
 			continue
 		}
 		if c.table != table {
@@ -265,18 +289,19 @@ func (p *ipSourceObjects) xtFamily(ctx context.Context, v6 bool, op string, u *i
 	}
 	if script.Len() != 0 {
 		script.WriteString("COMMIT\n")
-		_, err = returnCommand(ctx, script.String(), tool+"-restore", "--noflush")
+		err = xtRestore(ctx, tool, script.String())
 	}
-	return state, err
+	return state, errors.Join(disputed, err)
 }
 
 func (p *ipSourceObjects) xtAction(ctx context.Context, op string, now *sourceInspection) error {
+	var disputed error
 	var count, want int
 	var used *inventory
 	if now != nil {
 		used = now.used
 	}
-	if p.token != "" {
+	if p.token != "" && op != xtDelete {
 		cmd := setHeader
 		if op == xtAdd {
 			cmd = setCreate
@@ -300,7 +325,10 @@ func (p *ipSourceObjects) xtAction(ctx context.Context, op string, now *sourceIn
 		}
 		n, err := p.xtFamily(ctx, i == 1, op, used)
 		if err != nil {
-			return err
+			if op != xtDelete {
+				return err
+			}
+			disputed = errors.Join(disputed, err)
 		}
 		count += n
 		if p.token != "" {
@@ -310,7 +338,7 @@ func (p *ipSourceObjects) xtAction(ctx context.Context, op string, now *sourceIn
 	}
 	if op == xtDelete {
 		_, err := p.xtSets(ctx, setDestroy)
-		return err
+		return errors.Join(disputed, err)
 	}
 	if now != nil && count > 0 {
 		if count == want {
@@ -320,4 +348,13 @@ func (p *ipSourceObjects) xtAction(ctx context.Context, op string, now *sourceIn
 		}
 	}
 	return nil
+}
+func (p *ipSourceObjects) scanXT(raw, tool string, u *inventory) {
+	if u != nil {
+		for line := range strings.Lines(raw) {
+			if p.token == "" || !strings.Contains(line, p.token[:16]) {
+				u.firewall(p.cfg, line, tool, true)
+			}
+		}
+	}
 }

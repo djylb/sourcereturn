@@ -14,7 +14,7 @@ import (
 
 func testReload(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	run := namespaceRunner(ctx, t)
 	setupLAN(ctx, t, run)
@@ -39,18 +39,35 @@ func testReload(t *testing.T) {
 	for _, args := range [][]string{{"flush", tableWord, "inet", name}, {"flush", "ruleset"}, {"delete", tableWord, "inet", name}} {
 		run("nft", args...)
 		waitCreation(t, events)
-		if _, err = d.host.check(ctx); err != nil {
+		if _, err = d.observe(ctx, true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	run("nft", "delete", tableWord, "inet", name)
-	select {
-	case <-d.Done():
-		if !errors.Is(d.Err(), ErrReloadLimit) {
-			t.Fatal(d.Err())
+}
+func TestRepairSchedule(t *testing.T) {
+	var r repairSchedule
+	start := time.Unix(1000, 0)
+	for n := range 12 {
+		r.notice(start.Add(time.Duration(n) * 400 * time.Millisecond))
+	}
+	if !r.due.Equal(start.Add(maxMerge)) {
+		t.Fatal(r)
+	}
+	var h linuxSourceHost
+	for i := range repairLimit {
+		now := start.Add(time.Duration(i) * maxMerge)
+		if err := h.allowRepair(now, "test"); err != nil {
+			t.Fatal(err)
 		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+		h.recordRepair(now)
+		r.result(now, true, nil)
+		r.notice(now)
+		if delay := r.due.Sub(now); delay < mergeInterval || delay > maxMerge {
+			t.Fatal(delay)
+		}
+	}
+	if !errors.Is(h.allowRepair(start.Add(30*time.Second), "test"), ErrReloadLimit) || h.allowRepair(start.Add(repairWindow), "test") != nil {
+		t.Fatal(h.repairs)
 	}
 }
 

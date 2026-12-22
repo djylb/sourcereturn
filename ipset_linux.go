@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"net/netip"
 	"time"
 
 	"github.com/mdlayher/netlink"
@@ -32,7 +31,7 @@ const (
 	setPort     = 4
 )
 
-func (e lanEndpoint) setCommand(ctx context.Context, cmd netlink.HeaderType, v netip.AddrPort, end time.Time) error {
+func (e lanEndpoint) setCommand(ctx context.Context, cmd netlink.HeaderType) error {
 	a := netlink.NewAttributeEncoder()
 	a.Uint8(1, setProtocol)
 	a.String(setNameAttr, e.set)
@@ -46,34 +45,6 @@ func (e lanEndpoint) setCommand(ctx context.Context, cmd netlink.HeaderType, v n
 		a.Nested(setData, func(d *netlink.AttributeEncoder) error {
 			d.ByteOrder = binary.BigEndian
 			d.Uint32(setTimeout|unix.NLA_F_NET_BYTEORDER, 0)
-			return nil
-		})
-	case setAdd:
-		a.Nested(setData, func(d *netlink.AttributeEncoder) error {
-			d.ByteOrder = binary.BigEndian
-			d.Nested(1, func(ip *netlink.AttributeEncoder) error {
-				kind := uint16(1)
-				if v.Addr().Is6() {
-					kind++
-				}
-				ip.Bytes(kind|unix.NLA_F_NET_BYTEORDER, v.Addr().AsSlice())
-				return nil
-			})
-			proto := byte(unix.IPPROTO_TCP)
-			if e.protocol == udpProtocol {
-				proto = unix.IPPROTO_UDP
-			}
-			d.Uint8(setProto, proto)
-			d.Uint16(setPort|unix.NLA_F_NET_BYTEORDER, v.Port())
-			var ttl uint32
-			if !end.IsZero() {
-				seconds := max(1, time.Until(end)/time.Second+1)
-				if seconds > lateWindow/time.Second+1 {
-					return ErrInvalid
-				}
-				ttl = uint32(seconds)
-			}
-			d.Uint32(setTimeout|unix.NLA_F_NET_BYTEORDER, ttl)
 			return nil
 		})
 	case setHeader, setDestroy:
@@ -127,23 +98,76 @@ func (p *ipSourceObjects) xtSets(ctx context.Context, cmd netlink.HeaderType) (i
 	count := 0
 	var result error
 	p.endpoints(func(e lanEndpoint) {
-		if result != nil {
+		if result != nil && cmd != setDestroy {
 			return
 		}
-		err := e.setCommand(ctx, setHeader, netip.AddrPort{}, time.Time{})
+		err := e.setCommand(ctx, setHeader)
 		switch {
 		case errors.Is(err, unix.ENOENT):
 			if cmd == setCreate {
-				result = e.setCommand(ctx, setCreate, netip.AddrPort{}, time.Time{})
+				result = e.setCommand(ctx, setCreate)
 			}
 		case err != nil:
-			result = diagnostic(e.set, err)
+			result = errors.Join(result, diagnostic(e.set, err))
 		default:
 			count++
 			if cmd == setDestroy {
-				result = e.setCommand(ctx, setDestroy, netip.AddrPort{}, time.Time{})
+				const grace = 250 * time.Millisecond
+				release, cancel := context.WithTimeout(ctx, grace)
+				defer cancel()
+				result = errors.Join(result, bounded(release, func(ctx context.Context) error {
+					const setBusy = unix.Errno(4100)
+					err := e.setCommand(ctx, setDestroy)
+					if errors.Is(err, setBusy) {
+						return errors.Join(unix.EBUSY, err)
+					}
+					if errors.Is(err, unix.ENOENT) {
+						return nil
+					}
+					return err
+				}))
 			}
 		}
 	})
 	return count, result
+}
+func (e lanEndpoint) appendSet(messages []netlink.Message, group []timedKey) ([]netlink.Message, error) {
+	for _, k := range group {
+		v := k.visitor
+		a := netlink.NewAttributeEncoder()
+		a.Uint8(1, setProtocol)
+		a.String(setNameAttr, e.set)
+
+		a.Nested(setData, func(d *netlink.AttributeEncoder) error {
+			d.ByteOrder = binary.BigEndian
+			d.Nested(1, func(ip *netlink.AttributeEncoder) error {
+				kind := uint16(1)
+				if v.Addr().Is6() {
+					kind++
+				}
+				ip.Bytes(kind|unix.NLA_F_NET_BYTEORDER, v.Addr().AsSlice())
+				return nil
+			})
+			proto := byte(unix.IPPROTO_TCP)
+			if e.protocol == udpProtocol {
+				proto = unix.IPPROTO_UDP
+			}
+			d.Uint8(setProto, proto)
+			d.Uint16(setPort|unix.NLA_F_NET_BYTEORDER, v.Port())
+			seconds := max(1, (k.ttl+time.Second-1)/time.Second)
+			if seconds > liveLease/time.Second+1 {
+				return ErrInvalid
+			}
+			ttl := uint32(seconds)
+			d.Uint32(setTimeout|unix.NLA_F_NET_BYTEORDER, ttl)
+			return nil
+		})
+
+		data, err := a.Encode()
+		if err != nil {
+			return nil, err
+		}
+		messages = append(messages, netlink.Message{Header: netlink.Header{Type: unix.NFNL_SUBSYS_IPSET<<8 | setAdd, Flags: netlink.Request | netlink.Acknowledge}, Data: append([]byte{0, 0, 0, 0}, data...)})
+	}
+	return messages, nil
 }

@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func exchange(ctx context.Context, proto int, m netlink.Message) ([]netlink.Message, error) {
+func openNetlink(ctx context.Context, proto int) (*netlink.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -26,14 +26,23 @@ func exchange(ctx context.Context, proto int, m netlink.Message) ([]netlink.Mess
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = c.Close() }()
+
 	deadline := time.Now().Add(commandTimeout)
 	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
 		deadline = end
 	}
 	if err = c.SetDeadline(deadline); err != nil {
+		_ = c.Close()
 		return nil, err
 	}
+	return c, nil
+}
+func exchange(ctx context.Context, proto int, m netlink.Message) ([]netlink.Message, error) {
+	c, err := openNetlink(ctx, proto)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = c.Close() }()
 	replies, err := c.Execute(m)
 	if err != nil {
 		return nil, err
@@ -208,7 +217,7 @@ func (p *ipSourceObjects) interfaces(i int) []string {
 
 func (p *ipSourceObjects) changeRouting(ctx context.Context, i int, add bool, snapshot string) error {
 	for _, name := range p.interfaces(i) {
-		if !add && i >= returnLAN && !strings.Contains(snapshot, `"iif":"`+name+`"`) {
+		if i >= returnLAN && add == strings.Contains(snapshot, `"iif":"`+name+`"`) {
 			continue
 		}
 		msg, err := p.routeMessage(i, name, add)

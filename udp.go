@@ -25,33 +25,23 @@ type UDPFlow interface {
 // A second flow for the same pair fails with ErrPortInUse. The caller
 // controls admission limits, deadlines and idle expiry.
 func (s *Dialer) DialUDP(ctx context.Context, visitor netip.AddrPort, targets ...netip.AddrPort) (UDPFlow, error) {
-	if err := s.begin(); err != nil {
-		return nil, err
-	}
-	defer s.pending.Done()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if visitor.Port() == 0 {
-		return nil, ErrDenied
-	}
-	s.targetsMu.RLock()
-	defer s.targetsMu.RUnlock()
-	return s.dialUDP(ctx, visitor, targets, false)
-}
-func (s *Dialer) dialUDP(ctx context.Context, visitor netip.AddrPort, targets []netip.AddrPort, probe bool) (UDPFlow, error) {
-	if visitor.Port() == 0 || len(targets) == 0 {
-		return nil, ErrDenied
-	}
-	_, forwarded := s.cfg.lan(udpProtocol, targets[0])
-	addrs, err := s.cfg.admit(visitor.Addr(), s.cfg.DedicatedUDP, forwarded, targets)
+	a, dctx, err := s.startAttempt(ctx, udpProtocol, targets, false)
 	if err != nil {
 		return nil, err
 	}
-	if !probe && s.failedCheck(udpProtocol, targets[0]) {
-		return nil, ErrNoReply
+	defer s.endAttempt(a)
+	return s.dialUDP(dctx, visitor, a)
+}
+func (s *Dialer) dialUDP(ctx context.Context, visitor netip.AddrPort, a *attempt) (UDPFlow, error) {
+	if visitor.Port() == 0 {
+		return nil, ErrDenied
 	}
-	return s.openUDP(ctx, visitor, targets, addrs)
+	_, forwarded := a.cfg.lan(udpProtocol, a.target)
+	addrs, err := a.cfg.admit(visitor.Addr(), a.cfg.DedicatedUDP, forwarded, a.targets)
+	if err != nil {
+		return nil, err
+	}
+	return s.openUDP(ctx, visitor, a, addrs)
 }
 
 // RemoveUDPGuard removes the retained UDP protection after shutdown.

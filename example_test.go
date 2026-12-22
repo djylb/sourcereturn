@@ -8,27 +8,30 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/djylb/sourcereturn"
 )
 
 func ExampleOpen() {
 	// Supply the authenticated client and the administrator's local reservation.
-	connect := func(ctx context.Context, r sourcereturn.Config, client netip.Addr, target netip.AddrPort) (err error) {
+	connect := func(r sourcereturn.Config, client netip.Addr, target netip.AddrPort) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
 		d, err := sourcereturn.Open(ctx, r)
 		if err != nil {
 			return err
 		}
-		defer func() { err = errors.Join(err, d.Close()) }() //nolint:contextcheck // Closing the reservation must also work after caller cancellation.
+
 		c, err := d.DialContext(ctx, client, target)
 		if err != nil {
-			return err
+			return errors.Join(err, d.Close())
 		}
 		// Exchange application data over c.
-		return c.Close()
+		return errors.Join(c.Close(), d.Close())
 	}
 	// An empty reservation fails before any host setup.
-	err := connect(context.Background(), sourcereturn.Config{}, netip.Addr{}, netip.AddrPort{})
+	err := connect(sourcereturn.Config{}, netip.Addr{}, netip.AddrPort{})
 	fmt.Println(err != nil)
 	// Output: true
 }

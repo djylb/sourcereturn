@@ -30,6 +30,9 @@ func testXT(t *testing.T, ns, suite string) {
 	default:
 		t.Fatal("unrecognized suite")
 	}
+	if suffix == legacySuffix {
+		testXTLock(ctx, t)
+	}
 	dir := setupXT(t, run, suffix)
 	cfg := lanConfig(t.TempDir())
 	old := os.Getenv("PATH")
@@ -56,6 +59,9 @@ func testXT(t *testing.T, ns, suite string) {
 			t.Fatal(out)
 		}
 	}
+	cfg.Firewall = suffix
+	testXTLimit(ctx, t, cfg, run)
+	testXTDispute(ctx, t, cfg, run)
 }
 
 func setupXT(t *testing.T, run func(string, ...string) string, suffix string) string {

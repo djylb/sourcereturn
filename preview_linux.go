@@ -73,6 +73,9 @@ func preview(ctx context.Context, c Config, sources []netip.Addr) (Report, error
 // Both preview and the locked opener start with no private identities.
 // Installation and recovery then inspect the selected identities exactly.
 func evaluate(ctx context.Context, c Config, last sourceJournal, sources []netip.Addr) Report {
+	if c.Firewall != "" && last.Guard.Token != "" {
+		return Report{Shared: conflict(ErrTargetConflict, "retained native UDP guard requires nftables until explicitly removed")}
+	}
 	scan := c
 	scan.Table, scan.Priority, scan.MarkBit = 0, 0, 0
 	now, err := (&ipSourceObjects{cfg: scan}).inspect(ctx)
@@ -108,7 +111,7 @@ func (u *inventory) external(ctx context.Context, c Config, active bool) error {
 	if err := u.legacy(ctx, c); err != nil {
 		return err
 	}
-	if c.lanOnly() {
+	if c.lanOnly() && c.LANMark == 0 {
 		return nil
 	}
 	return u.tracked(ctx, c, active)

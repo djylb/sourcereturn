@@ -12,10 +12,6 @@ import (
 	"time"
 )
 
-const (
-	lateWindow = 2 * time.Minute
-)
-
 // A set belongs to one protocol, device and backend endpoint. Together
 // with the visitor address and port this identifies exactly one flow.
 type lanEndpoint struct {
@@ -30,7 +26,11 @@ func (p *ipSourceObjects) endpoints(yield func(lanEndpoint)) {
 			continue
 		}
 		for _, ap := range g.targets {
-			yield(lanEndpoint{endpoint{g.protocol, ap}, g.device, fmt.Sprintf("sr%s_%d", p.token[:12], i)})
+			index, ok := p.indices[g.protocol+ap.String()]
+			if !ok {
+				index = i
+			}
+			yield(lanEndpoint{endpoint{g.protocol, ap}, g.device, fmt.Sprintf("sr%s_%d", p.token[:12], index)})
 			i++
 		}
 	}
@@ -144,50 +144,25 @@ func (p *ipSourceObjects) lanRules(chain func(string, string), rule func(string)
 	})
 }
 
-// Keep the live keys across table repairs. On close the kernel expires
-// the exact guard independently of the connection tracking lifetime.
-type lanKey struct {
-	endpoint
-	visitor netip.AddrPort
-}
-
-func (p *ipSourceObjects) elements(ctx context.Context, keys map[lanKey]time.Time) error {
-	var batch strings.Builder
-	if err := p.writeElements(ctx, keys, &batch); err != nil || batch.Len() == 0 {
-		return err
-	}
-	_, err := returnCommand(ctx, batch.String(), "nft", "-f", "-")
-	return err
-}
 func (p *ipSourceObjects) writeElements(ctx context.Context, keys map[lanKey]time.Time, batch *strings.Builder) error {
-	var xtErr error
 	now := time.Now()
 	p.endpoints(func(e lanEndpoint) {
 		for k, end := range keys {
 			if k.endpoint != e.endpoint {
 				continue
 			}
-			ttl := ""
-			if !end.IsZero() {
-				if !end.After(now) {
-					continue
-				}
-				ttl = fmt.Sprintf(" timeout %dms", end.Sub(now).Milliseconds()+1)
-			}
-			if p.cfg.Firewall != "" {
-				if xtErr == nil {
-					xtErr = e.setCommand(ctx, setAdd, k.visitor, end)
-				}
+			ttl := keyTTL(end, now)
+			if ttl <= 0 {
 				continue
 			}
 			args := fmt.Sprintf("inet %s %s { %s . %d", p.name(), e.set, k.visitor.Addr(), k.visitor.Port())
-			batch.WriteString("add element " + args + " }\ndelete element " + args + " }\nadd element " + args + ttl + " }\n")
+			batch.WriteString("add element " + args + fmt.Sprintf(" timeout %dms", max(1, ttl.Milliseconds())) + " }\n")
 		}
 	})
-	return xtErr
+	return ctx.Err()
 }
 
-func (h *linuxSourceHost) remember(ctx context.Context, conn net.Conn, proto string, target netip.AddrPort) (func() error, error) {
+func (h *linuxSourceHost) remember(ctx context.Context, conn net.Conn, proto string, target netip.AddrPort) (retireFlow, error) {
 	visitor, err := netip.ParseAddrPort(conn.LocalAddr().String())
 	if err != nil {
 		return nil, err
@@ -199,7 +174,7 @@ func (h *linuxSourceHost) remember(ctx context.Context, conn net.Conn, proto str
 		return nil, err
 	}
 	h.keys[key] = time.Time{}
-	return func() error {
+	return func(batch flowKeys) error {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		// Serialize socket release with rule writers and re-admission. A
@@ -208,8 +183,16 @@ func (h *linuxSourceHost) remember(ctx context.Context, conn net.Conn, proto str
 		if h.release == nil {
 			return closeErr
 		}
-		end := time.Now().Add(lateWindow)
+		window := udpWindow
+		if proto == tcpProtocol {
+			window = tcpWindow
+		}
+		end := time.Now().Add(window)
 		h.keys[key] = end
+		if batch != nil {
+			batch[key] = end
+			return closeErr
+		}
 		return errors.Join(closeErr, h.plan().elements(context.WithoutCancel(ctx), map[lanKey]time.Time{key: end}))
 	}, nil
 }

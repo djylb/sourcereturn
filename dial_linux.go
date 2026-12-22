@@ -11,9 +11,9 @@ import (
 	"syscall"
 )
 
-func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target netip.AddrPort) (net.Conn, error) {
+func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target netip.AddrPort, lan string) (net.Conn, error) {
 	resources := h.routing
-	lan, _ := (Config{Forwarded: h.forwarded}).lan(tcpProtocol, target)
+
 	if err := checkPath(ctx, source, target, tcpProtocol, resources, lan); err != nil {
 		return nil, err
 	}

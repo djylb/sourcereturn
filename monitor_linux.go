@@ -4,6 +4,7 @@ package sourcereturn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -15,8 +16,9 @@ import (
 
 const (
 	repairWindow  = time.Minute
-	repairLimit   = 3
-	mergeInterval = 100 * time.Millisecond
+	repairLimit   = 5
+	mergeInterval = time.Second
+	maxMerge      = 5 * time.Second
 	tableWord     = "table"
 )
 
@@ -62,41 +64,104 @@ func (s *Dialer) notifications() <-chan struct{} {
 	return ch
 }
 
+type repairSchedule struct {
+	first, due, last time.Time
+	spacing, retry   time.Duration
+}
+
+func (r *repairSchedule) notice(now time.Time) {
+	if r.first.IsZero() {
+		r.first = now
+	}
+	r.due = now.Add(mergeInterval)
+	if limit := r.first.Add(maxMerge); r.due.After(limit) {
+		r.due = limit
+	}
+	if earliest := r.last.Add(r.spacing); r.due.Before(earliest) {
+		r.due = earliest
+	}
+}
+
+func (r *repairSchedule) result(now time.Time, restored bool, err error) {
+	if errors.Is(err, errMissing) && r.first.IsZero() {
+		r.notice(now)
+		return
+	}
+	if err != nil {
+		const minRetry = 100 * time.Millisecond
+		r.retry = min(maxMerge, max(minRetry, backoffFactor*r.retry))
+		r.due = now.Add(r.retry)
+		return
+	}
+	r.due, r.first, r.retry = time.Time{}, time.Time{}, 0
+	if restored {
+		if now.Sub(r.last) >= repairWindow {
+			r.spacing = 0
+		}
+		r.last = now
+		r.spacing = min(maxMerge, max(mergeInterval, r.spacing*backoffFactor))
+	}
+}
+
 func (s *Dialer) watch(ctx context.Context, notices <-chan struct{}) error {
-	tick := time.NewTicker(s.cfg.CheckInterval)
+	tick := time.NewTicker(min(s.cfg.CheckInterval, refreshInterval))
 	defer tick.Stop()
 	timer := time.NewTimer(mergeInterval)
 	defer timer.Stop()
-	timer.Stop()
-	var edge <-chan time.Time
+	var schedule repairSchedule
 	for {
+		var edge <-chan time.Time
+		if !schedule.due.IsZero() {
+			timer.Reset(time.Until(schedule.due))
+			edge = timer.C
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-notices:
-			if edge == nil {
-				timer.Reset(mergeInterval)
-				edge = timer.C
+			if edge != nil && time.Now().Before(schedule.due) {
+				if schedule.retry == 0 {
+					schedule.notice(time.Now())
+				}
+				continue
 			}
-			continue
 		case <-tick.C:
+			if edge != nil && time.Now().Before(schedule.due) {
+				continue
+			}
 		case <-edge:
 		}
-		timer.Stop()
-		edge = nil
-		restored, err := s.host.check(ctx)
+		restored, err := s.observe(ctx, edge != nil)
 		if ctx.Err() != nil {
 			return nil
 		}
-		switch {
-		case err != nil:
+		if err != nil && !temporary(err) {
 			s.withdraw(ctx, err)
 			slog.Error("sourcereturn stopped", "error", s.Err())
 			return nil
-		case restored:
+		}
+
+		schedule.result(time.Now(), restored, err)
+		if restored {
 			slog.Warn("sourcereturn restored missing owned objects")
 		}
 	}
+}
+
+func (s *Dialer) observe(ctx context.Context, repair bool) (bool, error) {
+	s.inspection.Lock()
+	defer s.inspection.Unlock()
+	var restored bool
+	var err error
+	if h, ok := s.host.(*linuxSourceHost); ok {
+		restored, err = h.inspectLive(ctx, repair, time.Now())
+	} else {
+		restored, err = s.host.check(ctx)
+	}
+	s.mu.Lock()
+	s.paused = err
+	s.mu.Unlock()
+	return restored, err
 }
 
 // A process ID is unavailable from the readback. Name the affected
@@ -105,12 +170,15 @@ func (h *linuxSourceHost) allowRepair(now time.Time, object string) error {
 	if now.Sub(h.repairs[0]) < repairWindow {
 		return conflict(ErrReloadLimit, fmt.Sprintf("%s changed more than %d times in %v", object, repairLimit, repairWindow))
 	}
-	copy(h.repairs[:], h.repairs[1:])
-	h.repairs[repairLimit-1] = now
 	return nil
 }
+func (h *linuxSourceHost) recordRepair(now time.Time) {
+	h.epoch++
+	copy(h.repairs[:], h.repairs[1:])
+	h.repairs[repairLimit-1] = now
+}
 
-func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection) (bool, error) {
+func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, write bool, now time.Time) (bool, error) {
 	j := &h.state
 	if current.conflict != nil {
 		return false, current.conflict
@@ -133,22 +201,32 @@ func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection) 
 		name = guardName
 		missing = true
 	}
-	if missing {
-		if err := h.allowRepair(time.Now(), name); err != nil {
-			return false, err
+	if !missing {
+		if j.Guard.Token != "" && current.guard != j.Guard.Snapshot {
+			return false, guardConflict()
 		}
+		return h.installObserved(ctx, current)
+	}
+	if !write {
+		return false, errMissing
+	}
+	if err := h.allowRepair(now, name); err != nil {
+		return false, err
 	}
 	if flushed {
 		if err := h.driver.remove(ctx, returnNFT, current.objects[returnNFT]); err != nil {
-			return false, err
+			return false, mutationError(err)
 		}
 		current.objects[returnNFT] = ""
 	}
 	fixed, err := h.ensureGuard(ctx)
 	if err != nil {
-		return false, err
+		return false, mutationError(err)
 	}
 	repaired, err := h.installObserved(ctx, current)
+	if err == nil && (fixed || repaired) {
+		h.recordRepair(now)
+	}
 	return fixed || repaired, err
 }
 
