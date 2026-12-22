@@ -20,8 +20,8 @@ type udpFlow struct {
 	loopback int
 }
 
-func configureUDP(fd int, v6 bool, bit uint32) error {
-	if err := configureSocket(fd, v6, bit); err != nil {
+func configureUDP(fd int, v6 bool, bit uint32, lan string) error {
+	if err := configureSocket(fd, v6, bit, lan); err != nil {
 		return err
 	}
 	level, info, recvErr := syscall.IPPROTO_IP, syscall.IP_PKTINFO, syscall.IP_RECVERR
@@ -35,8 +35,12 @@ func configureUDP(fd int, v6 bool, bit uint32) error {
 }
 
 func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, targets []netip.AddrPort, addrs []netip.Addr) (UDPFlow, error) {
+	lan := ""
+	if slices.Contains(s.cfg.Forwarded.UDP, targets[0]) {
+		lan = s.cfg.Forwarded.Interface
+	}
 	for _, target := range targets {
-		if err := checkRoutes(ctx, visitor.Addr(), target, udpProtocol, s.Resources()); err != nil {
+		if err := checkPath(ctx, visitor.Addr(), target, udpProtocol, s.Resources(), lan); err != nil {
 			return nil, err
 		}
 	}
@@ -49,12 +53,19 @@ func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, targets []
 	if v6 {
 		network = "udp6"
 	}
-	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+	control := func(_, _ string, raw syscall.RawConn) error {
 		var sockErr error
-		e := raw.Control(func(fd uintptr) { sockErr = configureUDP(int(fd), v6, s.cfg.MarkBit) })
+		e := raw.Control(func(fd uintptr) { sockErr = configureUDP(int(fd), v6, s.cfg.MarkBit, lan) })
 		return errors.Join(e, sockErr)
-	}}
-	pc, err := lc.ListenPacket(ctx, network, visitor.String())
+	}
+	var pc io.Closer
+	if lan != "" {
+		d := net.Dialer{LocalAddr: net.UDPAddrFromAddrPort(visitor), Control: control}
+		pc, err = d.DialContext(ctx, network, targets[0].String())
+	} else {
+		lc := net.ListenConfig{Control: control}
+		pc, err = lc.ListenPacket(ctx, network, visitor.String())
+	}
 	if errors.Is(err, syscall.EADDRINUSE) {
 		return nil, &CheckError{Reason: ErrPortInUse, Object: visitor.String(), Err: errors.Join(ErrConflict, err)}
 	}
@@ -70,6 +81,9 @@ func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, targets []
 	if err != nil {
 		return nil, err
 	}
+	if lan != "" {
+		return &udpFlow{sourceConn: tracked, socket: socket}, nil
+	}
 	return &udpFlow{sourceConn: tracked, socket: socket, local: slices.Clone(addrs), loopback: lo.Index}, nil
 }
 
@@ -83,7 +97,13 @@ func (f *udpFlow) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return f.send(b, dst.AddrPort())
 }
 func (f *udpFlow) send(b []byte, ap netip.AddrPort) (int, error) {
-	n, err := f.socket.WriteToUDPAddrPort(b, ap)
+	var n int
+	var err error
+	if f.loopback == 0 {
+		n, err = f.socket.Write(b)
+	} else {
+		n, err = f.socket.WriteToUDPAddrPort(b, ap)
+	}
 	if err != nil {
 		f.drainError()
 	}
@@ -111,7 +131,11 @@ func (f *udpFlow) receive(b []byte) (int, netip.AddrPort, error) {
 			f.drainError()
 			return 0, netip.AddrPort{}, err
 		}
-		if flags&syscall.MSG_CTRUNC != 0 || !f.fromLoopback(oob[:m]) || !assigned(f.local, src.Addr()) || !slices.ContainsFunc(f.udp, func(ap netip.AddrPort) bool { return ap.Port() == src.Port() }) {
+		if f.loopback == 0 {
+			if src != f.udp[0] {
+				continue
+			}
+		} else if flags&syscall.MSG_CTRUNC != 0 || !f.fromLoopback(oob[:m]) || !assigned(f.local, src.Addr()) || !slices.ContainsFunc(f.udp, func(ap netip.AddrPort) bool { return ap.Port() == src.Port() }) {
 			continue
 		}
 		if flags&syscall.MSG_TRUNC != 0 {
@@ -177,7 +201,7 @@ func (s *Dialer) setUDP(ctx context.Context, targets []netip.AddrPort) error {
 	defer s.mu.Unlock()
 	for c := range s.live {
 		for _, target := range c.udp {
-			if !slices.Contains(s.udpTargets, target) {
+			if !slices.Contains(s.udpTargets, target) && !slices.Contains(s.cfg.Forwarded.UDP, target) {
 				abort(c.Conn)
 				delete(s.live, c)
 				break
@@ -190,6 +214,9 @@ func (s *Dialer) setUDP(ctx context.Context, targets []netip.AddrPort) error {
 func (h *linuxSourceHost) replaceUDP(ctx context.Context, targets []netip.AddrPort) error {
 	c := h.state.Config
 	c.DedicatedUDP = targets
+	if err := c.validateResources(); err != nil {
+		return err
+	}
 	plan := ipSourceObjects{cfg: c, token: h.state.Token}
 	now, err := plan.inspect(ctx)
 	if err != nil {
@@ -205,7 +232,7 @@ func (h *linuxSourceHost) replaceUDP(ctx context.Context, targets []netip.AddrPo
 		return guardConflict()
 	}
 	for i, route := range []int{returnRoute, returnRoute6} {
-		h.state.Routed[i] = h.state.wants(route) || c.wants(route)
+		h.state.Routed[i] = h.state.wants(route+1) || c.wants(route+1)
 	}
 	if _, err = h.installObserved(ctx, now); err != nil {
 		return err

@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/bits"
 	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -44,10 +45,46 @@ func (u *inventory) useMask(mask uint32, who string) {
 	}
 }
 
+// Read the numeric chain header emitted by nft -n.
+func earlierNAT(line string) bool {
+	header, _, _ := strings.Cut(strings.TrimSpace(line), ";")
+	hook, ok := strings.CutPrefix(header, "type nat hook ")
+	if !ok {
+		return false
+	}
+	name, number, found := strings.Cut(hook, " priority ")
+	if !found {
+		return true
+	}
+	priority, err := strconv.Atoi(number)
+	switch name {
+	case "output", "prerouting":
+		return err != nil || priority <= destinationPriority
+	case "postrouting":
+		return err != nil || priority <= sourcePriority
+	default:
+		return false
+	}
+}
+
 func (u *inventory) firewall(c Config, line, who string, legacy bool) {
 	line = withoutRuleComments(line, legacy)
+	if !legacy && c.Forwarded.Interface != "" && earlierNAT(line) {
+		// A chain may delegate through maps or jumps. An earlier address
+		// translation cannot be undone by a later identity binding.
+		for _, g := range c.groups() {
+			if g.lan {
+				for _, ap := range g.targets {
+					u.blocked[endpoint{g.protocol, ap}] = conflict(ErrTargetConflict, who+" has earlier or equal NAT priority")
+				}
+			}
+		}
+	}
 	if strings.Contains(strings.ToLower(line), "dnat") || strings.Contains(strings.ToLower(line), "redirect") {
 		for _, group := range c.groups() {
+			if group.lan {
+				continue
+			}
 			for _, ap := range group.targets {
 				key := endpoint{group.protocol, ap}
 				if key.dnatConflict(line) {
@@ -194,12 +231,13 @@ type endpoint struct {
 }
 
 type targetGroup struct {
+	lan      bool
 	protocol string
 	targets  []netip.AddrPort
 }
 
-func (c Config) groups() [2]targetGroup {
-	return [2]targetGroup{{tcpProtocol, c.DedicatedTCP}, {udpProtocol, c.DedicatedUDP}}
+func (c Config) groups() [4]targetGroup {
+	return [4]targetGroup{{false, tcpProtocol, c.DedicatedTCP}, {false, udpProtocol, c.DedicatedUDP}, {true, tcpProtocol, c.Forwarded.TCP}, {true, udpProtocol, c.Forwarded.UDP}}
 }
 
 func (u *inventory) targetConflict(c Config) error {

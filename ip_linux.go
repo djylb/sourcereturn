@@ -93,21 +93,21 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 			return fmt.Errorf("%w: unreadable routing priority", ErrInvalid)
 		}
 	}
+	family := 0
+	if fam == "-6" {
+		family = 1
+	}
 	if p.cfg.Table != 0 && (tb == p.cfg.Table || i == returnRule && prio == p.cfg.Priority) {
 		b, e := json.Marshal(row)
 		if e != nil {
 			return e
 		}
-		index := i
-		if fam == "-6" {
-			index += returnRoute6
+		index := i + family*returnRoute6
+		if i == returnRule && p.cfg.Forwarded.Interface != "" && row.field("iif") == p.cfg.Forwarded.Interface {
+			index = returnLAN + family
 		}
 		now.objects[index] += fam + string(b) + "\n"
 		return nil
-	}
-	family := 0
-	if fam == "-6" {
-		family = 1
 	}
 	if i == returnRule {
 		if e := now.used.rule(row, fam, prio, tb, p.cfg.wants(family*returnRoute6)); e != nil {

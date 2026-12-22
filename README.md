@@ -1,8 +1,37 @@
 # sourcereturn
 
-Give a dedicated local TCP or UDP backend the authorized client's IPv4 or IPv6 address without adding a protocol header. Linux chooses the TCP source port. UDP preserves the client port. Both transports and both families can share one dialer, routing table, priority and mark bit. Each flow requires native client and backend addresses of the same family.
+Give a local or directly connected TCP or UDP backend the authorized client's IPv4 or IPv6 address without adding a protocol header. Linux chooses the TCP source port. UDP preserves the client port. Both transports and both families can share one dialer, routing table, priority and mark bit. Each flow requires native client and backend addresses of the same family.
 
-## Start a TCP service
+## Use a backend on the LAN
+
+Run the dialer on the Linux gateway the backend uses to reach the client. Both directions must traverse that gateway. Choose the interface that owns the connected route, such as the bridge master. A forwarded endpoint can also serve ordinary traffic and port forwards. Keep each active transport tuple unique across proxying, forwarding and address translation. Two packets with identical addresses, ports and protocol on the same link cannot identify different conversations.
+
+```go
+cfg := sourcereturn.Config{
+    StateDir: stateDir,
+    AllowSource: allow,
+    Forwarded: sourcereturn.Forwarded{
+        Interface: lanInterface,
+        TCP: tcpEndpoints,
+        UDP: udpEndpoints,
+    },
+}
+d, err := sourcereturn.Open(ctx, cfg)
+if err != nil {
+    return err
+}
+defer d.Close()
+```
+
+Use the same `DialContext` and `DialUDP` calls as for local services. Supply one concrete destination per forwarded UDP flow. The socket is connected, so the server must respond from exactly that address and port. The server can send first once the flow exists. Close the flow before reusing its client binding. `SetUDP` updates only the dedicated local list. The forwarded list and LAN interface are fixed for the dialer's lifetime. Both families and local endpoints can share that dialer.
+
+- Authenticate and authorize the visitor, destination and protocol before dialing. Reject private, trusted and on-link visitor addresses in your policy. The dialer checks assigned addresses, interface prefixes and direct routes. Use native, unzoned endpoints. Test each family with a real exchange. Route inspection cannot verify the remote gateway, firewall or server. A successful UDP dial alone proves no connectivity.
+- Forwarded sockets use a device binding and the reserved mark bit. An early prerouting rule checks the interface, endpoint, transparent socket and its mark before marking a reply. Only packets arriving on that interface use the LAN policy rule. No persistent connection mark, port reservation on the server or per-flow firewall update is needed. UDP continues after connection tracking expires.
+- Identity NAT bindings protect these packets before ordinary redirect and masquerade chains. The plan rejects earlier or equal NAT priorities and mark conflicts it cannot safely exclude. Keep policy routing to the backend direct. Other chains still run. Verify transparent interception, filtering, offload and return routing on the actual gateway. Preserve the private table across reloads. External replacement or mark changes can interrupt delivery before the monitor reacts.
+- The gateway needs socket matching, connection tracking, address translation and policy routing for each enabled family. Strict IPv4 reverse path filtering can remain enabled when the reverse lookup selects the receiving interface. The loopback requirement applies only to local targets.
+- The LAN path captures replies only while the matching socket exists. Late packets after close or process death follow ordinary network policy and can reach the client directly. Use this mode only where that is acceptable. On restart, use the same state directory and namespace for recovery. No dedicated UDP guard is installed for LAN endpoints.
+
+## Start a local TCP service
 
 Authenticate the client and authorize access to the specific backend before dialing. Reserve a local address and port exclusively for these connections. Keep ordinary traffic, including connections translated by a gateway, on other endpoints. For containers, the dialer and the listener must share the same network namespace. A shared bridge or a published port is insufficient.
 
@@ -32,7 +61,7 @@ func serve(ctx context.Context, stateDir string, backend netip.AddrPort,
 
 Normally open one dialer for the lifetime of the service and share it across connections. Keep the dialer if cleanup fails so you can retry shutdown. Never share a backend connection between clients.
 
-## Serve UDP
+## Serve local UDP
 
 Use `Config.DedicatedUDP` for concrete local addresses and ports. You can leave `DedicatedTCP` empty for UDP alone. A fixed listener, a wildcard listener and a dual-stack listener all work. List a concrete endpoint for each family you intend to use. **Reserve the entire UDP port across all addresses of that family in the namespace.** Replies from any of those addresses may reach the flow. Keep unrelated services, port forwarding and outbound clients off those ports, including during ephemeral port allocation. Use a separate namespace if this conflicts with other traffic.
 
@@ -85,7 +114,7 @@ The checks cover both families even for a single-family service. Set `Reserved.T
 
 ## Preview and diagnose
 
-`cfg.Validate()` checks static configuration without invoking callbacks. Supply an explicit `AllowSource` policy and at least one dedicated target. You can omit the directory until opening. The default `InterfaceAddrs` is `sourcereturn.SystemInterfaceAddrs`. A custom enumerator must return every assigned address or an error. Both callbacks must be concurrency-safe and return promptly.
+`cfg.Validate()` checks static configuration without invoking callbacks. Supply an explicit `AllowSource` policy and at least one target. You can omit the directory until opening. The default `InterfaceAddrs` is `sourcereturn.SystemInterfaceAddrs`. A custom enumerator must return every assigned address or an error. Both callbacks must be concurrency-safe and return promptly.
 
 ```go
 report, err := sourcereturn.Preview(ctx, cfg, clients...)
@@ -116,7 +145,7 @@ Invalid configuration matches `ErrInvalid`, ownership conflicts match `ErrConfli
 
 ## Operation and cleanup
 
-- `DialContext` and `DialUDP` check authorization and current interface addresses on each call. They use netlink to verify both reply routes from the listener address to this client. The ordinary route must be unicast. The marked route must deliver locally on loopback through the allocated table. Close each connection when finished.
+- `DialContext` and `DialUDP` check authorization and current interface addresses on each call. For local backends they use netlink to verify both reply routes from the listener address to this client. The ordinary route must be unicast. The marked route must deliver locally on loopback through the allocated table. Close each connection when finished.
 - The monitor verifies ownership every second by default. Set `CheckInterval` to change the interval. It restores missing owned objects. A conflict stops new dials and aborts active connections. The private postrouting chain drops TCP traffic from dedicated endpoints leaving through a non-loopback interface while installed. External firewall replacement can remove this protection before the next check.
 - Wait on `d.Done()` for shutdown and the cleanup attempt. `d.Err()` reports the stop cause and any cleanup error. `d.CleanupErr()` isolates the cleanup result. `d.Close()` stops pending and live connections, then removes verified routing and marking objects and clears only the owned mark bit. Resolve conflicts or let ambiguous marks expire and retry `Close`.
 - `InspectCleanup(stateDir)` reads the journal without taking a lock. `Pending` includes both a live owner and interrupted work. `Objects` lists recorded or pending objects and `Marks` indicates possible tracked flows. After successful cleanup the journal retains preferred numbers and any UDP guard. The retained guard appears in `Resources.UDPGuardTable` and does not imply pending cleanup. The lock file stays in place.
@@ -124,8 +153,8 @@ Invalid configuration matches `ErrInvalid`, ownership conflicts match `ErrConfli
 
 ## Linux requirements
 
-Keep all process threads in the listener's network namespace. Install full `ip`, `nft`, `conntrack` and the readers for any loaded legacy firewall tables. The process and its tools need permission to manage policy routing and netfilter in that namespace. The kernel must support transparent sockets, socket marks, connection tracking, nftables output route and postrouting filter hooks. Allow asymmetric loopback traffic for IPv4. If the host rejects ordinary routes sourced from loopback, choose another dedicated local address. The library leaves global sysctls unchanged.
+Keep all process threads in the dialer's network namespace. Install full `ip`, `nft`, `conntrack` and the readers for any loaded legacy firewall tables. The process and its tools need permission to manage policy routing and netfilter in that namespace. The kernel must support transparent sockets, socket marks, connection tracking, nftables output route and postrouting filter hooks. For local IPv4 targets, allow asymmetric loopback traffic. If the host rejects ordinary routes sourced from loopback, choose another dedicated local address. The library leaves global sysctls unchanged.
 
 ## Tests
 
-Run `go test -race ./...` for the portable suite. Set `SOURCERETURN_NETNS=1` on a capable Linux test system to include isolated network tests. They create fresh backend, client and forwarding test namespaces and cover dual-stack TCP and UDP, ordinary DNAT, resource conflicts and reuse, fragmentation, ICMP, firewall reloads, revocation and crash recovery. The tests also need `unshare`, `nsenter`, `nstat` and enough descriptors for 2,048 concurrent flows. Add `SOURCERETURN_BENCH=1` and run `go test -v -count=1 -run ^TestNetworkNamespace$` with both variables set to compare plain and transparent UDP backend round trips. The test counts payload bytes in both directions and excludes flow setup.
+Run `go test -race ./...` for the portable suite. Set `SOURCERETURN_NETNS=1` on a capable Linux test system to include isolated network tests. They create fresh backend, client and forwarding test namespaces and cover dual-stack local and forwarded TCP and UDP, server-first delivery, connection tracking expiry, ordinary DNAT, resource conflicts and reuse, fragmentation, ICMP, firewall reloads, revocation and crash recovery. The tests also need `unshare`, `nsenter`, `nstat` and enough descriptors for 2,048 concurrent flows. Add `SOURCERETURN_BENCH=1` and run `go test -v -count=1 -run ^TestNetworkNamespace$` with both variables set to compare plain and transparent UDP backend round trips. The test counts payload bytes in both directions and excludes flow setup.

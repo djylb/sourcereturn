@@ -13,9 +13,9 @@ const (
 	guardHook = "type filter hook postrouting priority 0; policy accept;"
 )
 
-// UDPFlow is a single unconnected datagram socket. Write uses the first
+// UDPFlow is a datagram socket. A forwarded flow is connected to one target. Write uses the first
 // authorized target. WriteTo accepts only authorized targets. ReadFrom
-// reports the actual local address and port used by the backend.
+// reports the actual address and port used by the backend.
 type UDPFlow interface {
 	net.Conn
 	net.PacketConn
@@ -37,14 +37,14 @@ func (s *Dialer) DialUDP(ctx context.Context, visitor netip.AddrPort, targets ..
 	}
 	s.udpMu.RLock()
 	defer s.udpMu.RUnlock()
-	addrs, err := s.cfg.admit(visitor.Addr(), s.udpTargets, targets)
+	addrs, err := s.cfg.admit(visitor.Addr(), s.udpTargets, s.cfg.Forwarded.UDP, targets)
 	if err != nil {
 		return nil, err
 	}
 	return s.openUDP(ctx, visitor, targets, addrs)
 }
 
-// SetUDP replaces the authorized UDP endpoints on a live dialer. It
+// SetUDP replaces the dedicated local UDP endpoints on a live dialer. It
 // closes flows that use a removed endpoint. An empty list revokes all
 // UDP flows. Previously protected ports remain guarded against late replies.
 func (s *Dialer) SetUDP(ctx context.Context, targets []netip.AddrPort) error {

@@ -21,6 +21,7 @@ import (
 )
 
 const (
+	lanSuite   = "lan"
 	clientIPv4 = "192.0.2.2"
 	clientIPv6 = "2001:db8::2"
 )
@@ -36,7 +37,7 @@ func TestNetworkNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getenv("SOURCERETURN_PARENT_NS") == "" {
-		for _, suite := range []string{"tcp", "udp", "guard"} {
+		for _, suite := range []string{"tcp", "udp", "guard", lanSuite} {
 			t.Run(suite, func(t *testing.T) { runIsolated(t, ns, suite) })
 		}
 		return
@@ -49,12 +50,20 @@ func TestNetworkNamespace(t *testing.T) {
 		if ns != os.Getenv("SOURCERETURN_TEST_NS") {
 			t.Fatal("unexpected crash helper namespace")
 		}
+		if os.Getenv("SOURCERETURN_SUITE") == lanSuite {
+			crashForwarded(t, dir)
+			return
+		}
 		crashAfterBatch(t, dir)
 		return // process exit leaves the active journal
 	}
 	inherited, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", os.Getppid()))
 	if err != nil || inherited != os.Getenv("SOURCERETURN_PARENT_NS") {
 		t.Fatal("cannot confirm parent namespace", err)
+	}
+	if os.Getenv("SOURCERETURN_SUITE") == lanSuite {
+		testForwarded(t, ns)
+		return
 	}
 	testDualReturn(t, ns)
 }
@@ -73,11 +82,9 @@ func runIsolated(t *testing.T, ns, suite string) {
 	}
 }
 
-func testDualReturn(t *testing.T, ns string) {
+func namespaceRunner(ctx context.Context, t *testing.T) func(string, ...string) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	run := func(name string, args ...string) string {
+	return func(name string, args ...string) string {
 		t.Helper()
 		out, e := exec.CommandContext(ctx, name, args...).CombinedOutput()
 		if e != nil {
@@ -85,6 +92,13 @@ func testDualReturn(t *testing.T, ns string) {
 		}
 		return string(out)
 	}
+}
+
+func testDualReturn(t *testing.T, ns string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	run := namespaceRunner(ctx, t)
 	run("ip", "link", "set", "lo", "up")
 	isolated := fixtureConfig()
 	isolated.AllowSource = func(netip.Addr) bool { return true }
@@ -160,7 +174,7 @@ func testConnections(ctx context.Context, t *testing.T, cfg Config, pid string, 
 		t.Fatal(err)
 	}
 	defer checkClose(t, d, nil)
-	if p, e := Preview(ctx, cfg); !errors.Is(e, ErrOwnerConflict) || !errors.Is(e, ErrCleanupRequired) || !p.Cleanup.Marks || len(p.Cleanup.Objects) != len(sourceObjects{}) {
+	if p, e := Preview(ctx, cfg); !errors.Is(e, ErrOwnerConflict) || !errors.Is(e, ErrCleanupRequired) || !p.Cleanup.Marks || len(p.Cleanup.Objects) != len(sourceObjects{})-2 {
 		t.Fatal("live owner preview", p, e)
 	}
 	if _, err = Open(ctx, cfg); err == nil {

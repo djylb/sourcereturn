@@ -1,4 +1,4 @@
-// Package sourcereturn dials dedicated local TCP and UDP backends using an
+// Package sourcereturn dials local and directly connected TCP and UDP backends using an
 // authorized client source address as the connection's peer address.
 //
 // Only Linux is supported. On other operating systems Open and Recover
@@ -42,10 +42,20 @@ var ErrConflict = errors.New("sourcereturn: reservation conflict")
 // ErrDenied indicates that the source or target failed admission checks.
 var ErrDenied = errors.New("sourcereturn: dial denied")
 
+// Forwarded identifies concrete endpoints on one directly attached network.
+// Interface is the routing interface, such as the bridge master. Leave the
+// entire value empty for local services alone.
+type Forwarded struct {
+	Interface string
+	TCP, UDP  []netip.AddrPort
+}
+
 // Config identifies resources exclusively assigned to one Dialer.
 // StateDir is a trusted absolute directory. Isolate dedicated endpoints
 // from ordinary DNAT, including after translation.
 type Config struct {
+	// Forwarded endpoints share the dialer but require no dedicated port.
+	Forwarded Forwarded
 	// DedicatedTCP lists the local addresses and ports for DialContext.
 	DedicatedTCP []netip.AddrPort
 	// DedicatedUDP reserves each listed port on all local addresses of
@@ -79,8 +89,8 @@ func (c Config) Validate() error {
 	if c.AllowSource == nil {
 		return fmt.Errorf("%w: a source authorization policy is required", ErrInvalid)
 	}
-	if len(c.DedicatedTCP) == 0 && len(c.DedicatedUDP) == 0 {
-		return fmt.Errorf("%w: dedicated endpoints are required", ErrInvalid)
+	if len(c.DedicatedTCP) == 0 && len(c.DedicatedUDP) == 0 && c.Forwarded.Interface == "" {
+		return fmt.Errorf("%w: endpoints are required", ErrInvalid)
 	}
 	return c.validateResources()
 }
@@ -103,14 +113,42 @@ func (c Config) validateResources() error {
 	if err := validateTargets(tcpProtocol, c.DedicatedTCP); err != nil {
 		return err
 	}
-	return validateTargets(udpProtocol, c.DedicatedUDP)
+	if err := validateTargets(udpProtocol, c.DedicatedUDP); err != nil {
+		return err
+	}
+	f := c.Forwarded
+	if (f.Interface == "") != (len(f.TCP) == 0 && len(f.UDP) == 0) || f.Interface == "lo" || len(f.Interface) > 15 {
+		return fmt.Errorf("%w: forwarded endpoints require a LAN interface", ErrInvalid)
+	}
+	// The interface is also used in quoted firewall expressions.
+	for _, b := range f.Interface {
+		switch {
+		case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9', b == '-', b == '_', b == '.':
+		default:
+			return fmt.Errorf("%w: invalid LAN interface", ErrInvalid)
+		}
+	}
+	if err := validateTargets(tcpProtocol, f.TCP); err != nil {
+		return err
+	}
+	if err := validateTargets(udpProtocol, f.UDP); err != nil {
+		return err
+	}
+	for _, group := range []struct{ local, lan []netip.AddrPort }{{c.DedicatedTCP, f.TCP}, {c.DedicatedUDP, f.UDP}} {
+		for _, ap := range group.lan {
+			if ap.Addr().IsLoopback() || slices.Contains(group.local, ap) {
+				return fmt.Errorf("%w: invalid forwarded endpoint %s", ErrInvalid, ap)
+			}
+		}
+	}
+	return nil
 }
 
 func validateTargets(protocol string, targets []netip.AddrPort) error {
 	seen := make(map[netip.AddrPort]bool, len(targets))
 	for _, a := range targets {
 		if a.Addr().Is4In6() || a.Addr().Zone() != "" || a.Port() == 0 || !a.Addr().IsGlobalUnicast() && !a.Addr().IsLoopback() || seen[a] {
-			return fmt.Errorf("%w: invalid or duplicate dedicated %s endpoint %s", ErrInvalid, protocol, a)
+			return fmt.Errorf("%w: invalid or duplicate %s endpoint %s", ErrInvalid, protocol, a)
 		}
 		seen[a] = true
 	}
@@ -211,7 +249,7 @@ func (s *Dialer) stopLocked() {
 }
 
 // DialContext binds only the authorized client source address. The kernel chooses
-// the source port; the target endpoint isolates this path from DNAT.
+// the source port; forwarded sockets are bound to the LAN interface.
 func (s *Dialer) DialContext(ctx context.Context, source netip.Addr, target netip.AddrPort) (net.Conn, error) {
 	if err := s.begin(); err != nil {
 		return nil, err
@@ -220,7 +258,7 @@ func (s *Dialer) DialContext(ctx context.Context, source netip.Addr, target neti
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := s.cfg.admit(source, s.cfg.DedicatedTCP, []netip.AddrPort{target}); err != nil {
+	if _, err := s.cfg.admit(source, s.cfg.DedicatedTCP, s.cfg.Forwarded.TCP, []netip.AddrPort{target}); err != nil {
 		return nil, err
 	}
 	// Either caller cancellation or shutdown interrupts a pending dial.
@@ -262,9 +300,17 @@ func (s *Dialer) track(c net.Conn, udp []netip.AddrPort) (*sourceConn, error) {
 	return tracked, nil
 }
 
-func (c Config) admit(source netip.Addr, allowed, targets []netip.AddrPort) ([]netip.Addr, error) {
+func (c Config) admit(source netip.Addr, local, forwarded, targets []netip.AddrPort) ([]netip.Addr, error) {
 	if len(targets) == 0 || !source.IsGlobalUnicast() || source.Zone() != "" || source.Is4In6() || !c.AllowSource(source) {
 		return nil, ErrDenied
+	}
+	lan := slices.Contains(forwarded, targets[0])
+	allowed := local
+	if lan {
+		if len(targets) != 1 {
+			return nil, ErrDenied
+		}
+		allowed = forwarded
 	}
 	for _, target := range targets {
 		if source.BitLen() != target.Addr().BitLen() || source == target.Addr() || !slices.Contains(allowed, target) {
@@ -281,7 +327,11 @@ func (c Config) admit(source netip.Addr, allowed, targets []netip.AddrPort) ([]n
 		}
 	}
 	for _, target := range targets {
-		if !assigned(addrs, target.Addr()) {
+		if lan {
+			if assigned(addrs, target.Addr()) {
+				return nil, &CheckError{Reason: ErrTargetConflict, Object: target.String(), Err: ErrDenied}
+			}
+		} else if !assigned(addrs, target.Addr()) {
 			return nil, &CheckError{Reason: ErrNotLocal, Object: target.String(), Err: ErrDenied}
 		}
 	}

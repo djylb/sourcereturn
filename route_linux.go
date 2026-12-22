@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"syscall"
@@ -28,7 +29,7 @@ func checkRoutes(ctx context.Context, source netip.Addr, target netip.AddrPort, 
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if err = lookupRoute(fd, source, target.Addr(), protocol, mark, r.Table); err != nil {
+		if err = lookupRoute(fd, source, target.Addr(), protocol, mark, r.Table, 0); err != nil {
 			return &CheckError{Reason: ErrNoRoute, Object: fmt.Sprintf("%s from %s to %s mark %#x", protocol, target, source, mark), Err: errors.Join(ErrConflict, err)}
 		}
 		if r.MarkBit == 0 {
@@ -42,14 +43,15 @@ const (
 	scalarSize   = 4
 	fibMatch     = 0x2000
 	lookupTable  = 0x1000
+	routeVia     = 18 // RTA_VIA is absent from the frozen syscall package.
 	routeMark    = 16
 	routeIPProto = 27
 )
 
-func routeRequest(dst, src netip.Addr, protocol string, mark uint32) []byte {
+func routeRequest(dst, src netip.Addr, protocol string, mark uint32, iif uint32) []byte {
 	const header = syscall.NLMSG_HDRLEN
-	// Two address attributes and two aligned scalar attributes.
-	const attrCount = 4
+	// Two address attributes and up to three aligned scalar attributes.
+	const attrCount = 5
 	const v4size = header + syscall.SizeofRtMsg + attrCount*(syscall.SizeofRtAttr+net.IPv4len)
 	const v6size = v4size + 2*(net.IPv6len-net.IPv4len)
 	const v4bits, v6bits = 32, 128
@@ -60,36 +62,45 @@ func routeRequest(dst, src netip.Addr, protocol string, mark uint32) []byte {
 	order.PutUint32(b[8:], 1)
 	addrLen := uint16(net.IPv4len)
 	b[header] = syscall.AF_INET
-	order.PutUint32(b, v4size)
 	b[header+1], b[header+2] = v4bits, v4bits
 	if dst.Is6() {
 		addrLen = net.IPv6len
 		b[header] = syscall.AF_INET6
-		order.PutUint32(b, v6size)
 		b[header+1], b[header+2] = v6bits, v6bits
 	}
 	order.PutUint32(b[header+8:], fibMatch|lookupTable)
+	length := uint32(header + syscall.SizeofRtMsg)
 	attr := func(kind, size uint16, v []byte) {
+		length += syscall.SizeofRtAttr + uint32(size)
 		b = order.AppendUint16(b, syscall.SizeofRtAttr+size)
 		b = order.AppendUint16(b, kind)
 		b = append(b, v...)
 		for len(b)%syscall.RTA_ALIGNTO != 0 {
+			length++
 			b = append(b, 0)
 		}
 	}
 	attr(syscall.RTA_DST, addrLen, dst.AsSlice())
-	attr(syscall.RTA_SRC, addrLen, src.AsSlice())
+	if src.IsValid() {
+		attr(syscall.RTA_SRC, addrLen, src.AsSlice())
+	} else {
+		b[header+2] = 0
+	}
+	if iif != 0 && mark != 0 {
+		attr(syscall.RTA_IIF, scalarSize, order.AppendUint32(nil, iif))
+	}
 	attr(routeMark, scalarSize, order.AppendUint32(nil, mark))
 	proto := byte(syscall.IPPROTO_TCP)
 	if protocol == udpProtocol {
 		proto = syscall.IPPROTO_UDP
 	}
 	attr(routeIPProto, 1, []byte{proto})
+	order.PutUint32(b, length)
 	return b
 }
 
-func lookupRoute(fd int, dst, src netip.Addr, protocol string, mark, table uint32) error {
-	req := routeRequest(dst, src, protocol, mark)
+func lookupRoute(fd int, dst, src netip.Addr, protocol string, mark, table uint32, iif uint32) error {
+	req := routeRequest(dst, src, protocol, mark, iif)
 	if err := syscall.Sendto(fd, req, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
 		return err
 	}
@@ -113,45 +124,140 @@ func lookupRoute(fd int, dst, src netip.Addr, protocol string, mark, table uint3
 	if m.Header.Type != syscall.RTM_NEWROUTE || len(m.Data) < syscall.SizeofRtMsg || m.Data[0] != req[syscall.NLMSG_HDRLEN] {
 		return syscall.EPROTO
 	}
-	if mark == 0 {
-		if m.Data[7] != syscall.RTN_UNICAST {
-			return syscall.ENETUNREACH
-		}
-		return nil
+	if mark != 0 {
+		return localRoute(m, table)
 	}
-	return localRoute(m, table)
+	if m.Data[7] != syscall.RTN_UNICAST {
+		return syscall.ENETUNREACH
+	}
+	if iif != 0 {
+		return directRoute(m, iif)
+	}
+	return nil
+}
+
+// A policy-selected tunnel or a next hop must not pass the LAN check.
+// Include the selected kernel objects in the caller's diagnostic.
+func directRoute(m syscall.NetlinkMessage, index uint32) error {
+	route, err := routeInfo(m)
+	if err != nil {
+		return err
+	}
+	if route.indirect || route.index != index {
+		name := fmt.Sprintf("ifindex %d", route.index)
+		if dev, e := net.InterfaceByIndex(int(route.index)); e == nil {
+			name = dev.Name
+		}
+		return fmt.Errorf("table %d dev %s is not directly attached to the selected LAN: %w", route.table, name, syscall.ENETUNREACH)
+	}
+	return nil
+}
+
+type routeSelection struct {
+	table, index uint32
+	indirect     bool
+}
+
+func routeInfo(m syscall.NetlinkMessage) (routeSelection, error) {
+	attrs, err := syscall.ParseNetlinkRouteAttr(&m)
+	if err != nil {
+		return routeSelection{}, err
+	}
+	r := routeSelection{table: uint32(m.Data[4])}
+	for _, a := range attrs {
+		switch a.Attr.Type {
+		case syscall.RTA_GATEWAY, routeVia, syscall.RTA_MULTIPATH:
+			r.indirect = true
+		case syscall.RTA_TABLE, syscall.RTA_OIF:
+			if len(a.Value) != scalarSize {
+				return routeSelection{}, syscall.EPROTO
+			}
+			value := binary.NativeEndian.Uint32(a.Value)
+			if a.Attr.Type == syscall.RTA_TABLE {
+				r.table = value
+			} else {
+				r.index = value
+			}
+		}
+	}
+	return r, nil
 }
 
 func localRoute(m syscall.NetlinkMessage, table uint32) error {
 	if m.Data[7] != syscall.RTN_LOCAL {
 		return syscall.ENETUNREACH
 	}
-	attrs, err := syscall.ParseNetlinkRouteAttr(&m)
+	route, err := routeInfo(m)
 	if err != nil {
 		return err
 	}
-	got := uint32(m.Data[4])
-	var index uint32
-	for _, a := range attrs {
-		if len(a.Value) != scalarSize {
-			continue
-		}
-		switch a.Attr.Type {
-		case syscall.RTA_TABLE:
-			got = binary.NativeEndian.Uint32(a.Value)
-		case syscall.RTA_OIF:
-			index = binary.NativeEndian.Uint32(a.Value)
-		}
-	}
-	if got != table || index == 0 {
+	if route.table != table || route.index == 0 || route.indirect {
 		return syscall.ENETUNREACH
 	}
-	dev, err := net.InterfaceByIndex(int(index))
+	dev, err := net.InterfaceByIndex(int(route.index))
 	if err != nil {
 		return err
 	}
 	if dev.Name != "lo" || dev.Flags&net.FlagLoopback == 0 {
 		return syscall.ENETUNREACH
+	}
+	return nil
+}
+
+func checkPath(ctx context.Context, source netip.Addr, target netip.AddrPort, protocol string, r Resources, lan string) error {
+	if lan == "" {
+		return checkRoutes(ctx, source, target, protocol, r)
+	}
+	return checkLAN(ctx, source, target, protocol, r, lan)
+}
+
+// Verify the ordinary target route before binding to a device. Forcing the
+// interface alone can hide an earlier policy routing the LAN into a tunnel.
+func checkLAN(ctx context.Context, source netip.Addr, target netip.AddrPort, protocol string, r Resources, lan string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		return &CheckError{Reason: ErrNoRoute, Object: fmt.Sprintf("%s %s on %s", protocol, target, lan), Err: err}
+	}
+	dev, err := net.InterfaceByName(lan)
+	if err != nil {
+		return fail(err)
+	}
+	if dev.Flags&net.FlagUp == 0 || dev.Flags&net.FlagLoopback != 0 {
+		return fail(syscall.ENETDOWN)
+	}
+	if source.IsValid() {
+		addrs, e := dev.Addrs()
+		if e != nil {
+			return fail(e)
+		}
+		for _, a := range addrs {
+			prefix, e := netip.ParsePrefix(a.String())
+			if e != nil {
+				return fail(e)
+			}
+			if prefix.Contains(source) {
+				return &CheckError{Reason: ErrTargetConflict, Object: "source on " + lan, Err: ErrDenied}
+			}
+		}
+	}
+	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, syscall.NETLINK_ROUTE)
+	if err != nil {
+		return fail(err)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	if dev.Index <= 0 || dev.Index > math.MaxInt32 {
+		return fail(syscall.ENODEV)
+	}
+	index := uint32(dev.Index)
+	if err = lookupRoute(fd, target.Addr(), netip.Addr{}, protocol, 0, 0, index); err != nil {
+		return fail(err)
+	}
+	if source.IsValid() && r.MarkBit != 0 {
+		if err = lookupRoute(fd, source, target.Addr(), protocol, r.MarkBit, r.Table, index); err != nil {
+			return fail(err)
+		}
 	}
 	return nil
 }

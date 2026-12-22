@@ -18,11 +18,13 @@ const (
 	returnRule
 	returnRoute6
 	returnRule6
+	returnLAN
+	returnLAN6
 	returnNFT
 )
 
 func objectName(index int) string {
-	return [...]string{"IPv4 route", "IPv4 rule", "IPv6 route", "IPv6 rule", "nft table"}[index]
+	return [...]string{"IPv4 route", "IPv4 rule", "IPv6 route", "IPv6 rule", "IPv4 LAN rule", "IPv6 LAN rule", "nft table"}[index]
 }
 
 // Identity snapshots and conflicts with other objects serve different
@@ -202,5 +204,5 @@ func (r *returnObjects) ownerConflict(i int, detail string) error {
 }
 
 func (j *sourceJournal) wants(i int) bool {
-	return j.Config.wants(i) || i < returnNFT && j.Routed[i/returnRoute6]
+	return j.Config.wants(i) || i < returnLAN && j.Routed[i/returnRoute6]
 }

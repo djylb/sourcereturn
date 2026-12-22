@@ -145,7 +145,7 @@ func (r *Report) checkEndpoints(ctx context.Context, c Config, u *inventory, add
 				f.Err = u.familyError(i)
 			}
 		}
-		if i == 0 {
+		if i == 0 && c.wants(returnRule) {
 			f.Err = errors.Join(f.Err, diagnostic("rp_filter", checkRPF()))
 		}
 		for _, group := range c.groups() {
@@ -160,7 +160,11 @@ func (r *Report) checkEndpoints(ctx context.Context, c Config, u *inventory, add
 				if ap.Addr().Is6() != (i == 1) {
 					continue
 				}
-				checks := u.targetChecks(ctx, ap, group.protocol, addrs, sources, probe)
+				lan := ""
+				if group.lan {
+					lan = c.Forwarded.Interface
+				}
+				checks := u.targetChecks(ctx, ap, group.protocol, lan, addrs, sources, probe)
 				f.Targets = append(f.Targets, checks...)
 			}
 		}
@@ -168,9 +172,14 @@ func (r *Report) checkEndpoints(ctx context.Context, c Config, u *inventory, add
 	}
 }
 
-func (u *inventory) targetChecks(ctx context.Context, ap netip.AddrPort, protocol string, addrs, sources []netip.Addr, probe error) []TargetCheck {
+func (u *inventory) targetChecks(ctx context.Context, ap netip.AddrPort, protocol, lan string, addrs, sources []netip.Addr, probe error) []TargetCheck {
 	base := errors.Join(probe, u.blocked[endpoint{protocol, ap}])
-	if !assigned(addrs, ap.Addr()) {
+	if lan != "" {
+		if assigned(addrs, ap.Addr()) {
+			base = errors.Join(base, conflict(ErrTargetConflict, ap.String()))
+		}
+		base = errors.Join(base, checkLAN(ctx, netip.Addr{}, ap, protocol, Resources{}, lan))
+	} else if !assigned(addrs, ap.Addr()) {
 		base = errors.Join(base, conflict(ErrNotLocal, ap.String()))
 	}
 	var checks []TargetCheck
@@ -182,7 +191,7 @@ func (u *inventory) targetChecks(ctx context.Context, ap netip.AddrPort, protoco
 		if assigned(addrs, src) {
 			err = errors.Join(err, ErrDenied)
 		} else if err == nil {
-			err = checkRoutes(ctx, src, ap, protocol, Resources{})
+			err = checkPath(ctx, src, ap, protocol, Resources{}, lan)
 		}
 		checks = append(checks, TargetCheck{Protocol: protocol, Target: ap, Source: src, Err: err})
 	}

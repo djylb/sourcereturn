@@ -8,12 +8,17 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"syscall"
 )
 
 func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target netip.AddrPort) (net.Conn, error) {
 	resources := h.routing
-	if err := checkRoutes(ctx, source, target, tcpProtocol, resources); err != nil {
+	lan := ""
+	if slices.Contains(h.forwarded.TCP, target) {
+		lan = h.forwarded.Interface
+	}
+	if err := checkPath(ctx, source, target, tcpProtocol, resources, lan); err != nil {
 		return nil, err
 	}
 	network := "tcp4"
@@ -22,7 +27,7 @@ func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target ne
 	}
 	d := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(source, 0)), Control: func(_, _ string, raw syscall.RawConn) error {
 		var sockErr error
-		err := raw.Control(func(fd uintptr) { sockErr = configureSocket(int(fd), source.Is6(), resources.MarkBit) })
+		err := raw.Control(func(fd uintptr) { sockErr = configureSocket(int(fd), source.Is6(), resources.MarkBit, lan) })
 		return errors.Join(err, sockErr)
 	}}
 	return d.DialContext(ctx, network, target.String())
@@ -31,7 +36,12 @@ func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target ne
 // IPV6_TRANSPARENT (Linux UAPI) is missing from the frozen syscall package.
 const ipv6Transparent = 75
 
-func configureSocket(fd int, v6 bool, bit uint32) error {
+func configureSocket(fd int, v6 bool, bit uint32, lan string) error {
+	if lan != "" {
+		if err := syscall.BindToDevice(fd, lan); err != nil {
+			return err
+		}
+	}
 	level, option := syscall.IPPROTO_IP, syscall.IP_TRANSPARENT
 	if v6 {
 		level, option = syscall.IPPROTO_IPV6, ipv6Transparent
@@ -63,7 +73,7 @@ func probeSocket(v6 bool, bit uint32, protocol string) error {
 		return err
 	}
 	if protocol == udpProtocol {
-		return errors.Join(configureUDP(fd, v6, bit), syscall.Close(fd))
+		return errors.Join(configureUDP(fd, v6, bit, ""), syscall.Close(fd))
 	}
-	return errors.Join(configureSocket(fd, v6, bit), syscall.Close(fd))
+	return errors.Join(configureSocket(fd, v6, bit, ""), syscall.Close(fd))
 }

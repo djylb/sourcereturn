@@ -56,7 +56,9 @@ func TestDialerRollback(t *testing.T) {
 	for failure := 1; failure <= len(sourceObjects{}); failure++ {
 		f := &returnFixture{fail: failure}
 		var persisted sourceJournal
-		r := returnObjects{driver: f, state: sourceJournal{Config: fixtureConfig()}, save: func(j sourceJournal) error { persisted = j; return nil }}
+		cfg := fixtureConfig()
+		cfg.Forwarded = Forwarded{Interface: "lan0", TCP: cfg.DedicatedTCP}
+		r := returnObjects{driver: f, state: sourceJournal{Config: cfg}, save: func(j sourceJournal) error { persisted = j; return nil }}
 		if _, err := r.install(ctx); err == nil {
 			t.Fatal("injected failure passed")
 		}

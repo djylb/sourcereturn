@@ -30,6 +30,7 @@ const commandTimeout = 4 * time.Second
 type linuxSourceHost struct {
 	mu sync.Mutex
 	returnObjects
+	forwarded  Forwarded
 	routing    Resources // immutable while TCP dials run concurrently with UDP updates
 	files      journalFiles
 	dir        string
@@ -69,6 +70,8 @@ func open(ctx context.Context, cfg Config) (*Dialer, error) {
 	if cfg.InterfaceAddrs == nil {
 		cfg.InterfaceAddrs = SystemInterfaceAddrs
 	}
+	cfg.Forwarded.TCP = slices.Clone(cfg.Forwarded.TCP)
+	cfg.Forwarded.UDP = slices.Clone(cfg.Forwarded.UDP)
 	cfg.DedicatedTCP = slices.Clone(cfg.DedicatedTCP)
 	cfg.DedicatedUDP = slices.Clone(cfg.DedicatedUDP)
 	h, err := openSourceHost(ctx, cfg)
@@ -169,6 +172,7 @@ func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 		return nil, errors.Join(err, h.cleanup(cctx))
 	}
 	h.routing = c.resources()
+	h.forwarded = c.Forwarded
 	keep = true
 	return h, nil
 }
