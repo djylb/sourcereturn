@@ -169,7 +169,7 @@ For local IPv4 targets, allow asymmetric loopback traffic. If the host rejects o
 
 ## Own other objects
 
-Package [`netown`](netown) holds the parts that do not depend on source addresses: choosing free marks, tables and priorities, a journal tied to one boot and network namespace, an ownership ledger that installs, verifies and removes objects one by one, change notifications, a repair schedule and budget, and exact removal of tracked connections. The dialer uses the same package. A program that adds its own rules can use it to follow the same procedure.
+Package [`netown`](netown) holds the parts that do not depend on source addresses: choosing free marks, tables and priorities, a journal tied to one boot and network namespace, an ownership ledger that installs, verifies and removes objects one by one, change notifications, a repair schedule and budget, interface addresses, and exact removal of tracked connections. The dialer uses the same package. A program that adds its own rules can use it to follow the same procedure.
 
 ## Tests
 

@@ -26,6 +26,7 @@ const (
 	updatesSuite = "updates"
 	reviewSuite  = "review"
 	forgetSuite  = "forget"
+	addressSuite = "address"
 	reloadSuite  = "reload"
 	guardSuite   = "guard"
 	nftTool      = "nft"
@@ -45,7 +46,7 @@ func TestNetworkNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getenv("SOURCERETURN_PARENT_NS") == "" {
-		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, updatesSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft", forgetSuite} {
+		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, updatesSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft", forgetSuite, addressSuite} {
 			t.Run(suite, func(t *testing.T) { runIsolated(t, ns, suite) })
 		}
 		return
@@ -69,7 +70,11 @@ func TestNetworkNamespace(t *testing.T) {
 	if err != nil || inherited != os.Getenv("SOURCERETURN_PARENT_NS") {
 		t.Fatal("cannot confirm parent namespace", err)
 	}
-	suite := os.Getenv("SOURCERETURN_SUITE")
+	runSuite(t, ns, os.Getenv("SOURCERETURN_SUITE"))
+}
+
+func runSuite(t *testing.T, ns, suite string) {
+	t.Helper()
 	switch {
 	case suite == lanSuite:
 		testForwarded(t, ns)
@@ -79,6 +84,8 @@ func TestNetworkNamespace(t *testing.T) {
 		testTranslation(t)
 	case suite == forgetSuite:
 		testForget(t)
+	case suite == addressSuite:
+		testAddresses(t)
 	case suite == reloadSuite:
 		testReload(t)
 	case suite == updatesSuite:

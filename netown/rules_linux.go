@@ -415,9 +415,12 @@ func VisitRules(raw string, visit func(RuleLine)) {
 }
 
 // VisitLegacyRules calls visit for each line of the loaded legacy tables,
-// which nft does not list. A host without the matching tool is an error.
+// which nft does not list. A host without a matching tool is an error.
 func VisitLegacyRules(ctx context.Context, visit func(RuleLine)) error {
-	for _, p := range []struct{ file, tool string }{{"/proc/net/ip_tables_names", "iptables-legacy-save"}, {"/proc/net/ip6_tables_names", "ip6tables-legacy-save"}} {
+	for _, p := range []struct{ file, tool, plain string }{
+		{"/proc/net/ip_tables_names", "iptables-legacy-save", "iptables-save"},
+		{"/proc/net/ip6_tables_names", "ip6tables-legacy-save", "ip6tables-save"},
+	} {
 		b, err := os.ReadFile(p.file)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -429,12 +432,22 @@ func VisitLegacyRules(ctx context.Context, visit func(RuleLine)) error {
 			continue
 		}
 		out, err := Command(ctx, "", p.tool)
+		if errors.Is(err, ErrToolMissing) && legacyTool(ctx, p.plain) {
+			out, err = Command(ctx, "", p.plain)
+		}
 		if err != nil {
 			return err
 		}
 		VisitSavedRules(out, p.tool, visit)
 	}
 	return nil
+}
+
+// legacyTool reports whether the tool without a variant in its name reads
+// the legacy tables, as on hosts that have only this one.
+func legacyTool(ctx context.Context, name string) bool {
+	version, err := Command(ctx, "", name, "--version")
+	return err == nil && !strings.Contains(version, "nf_tables")
 }
 
 // VisitSavedRules calls visit for each line that iptables-save printed.
