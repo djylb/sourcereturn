@@ -37,12 +37,22 @@ const (
 	cleanupTimeout = 30 * time.Second
 )
 
+// sharedError has the text of this package and also matches the error of
+// package netown that it stands for.
+type sharedError struct {
+	base error
+	text string
+}
+
+func (e *sharedError) Error() string { return e.text }
+func (e *sharedError) Unwrap() error { return e.base }
+
 // ErrInvalid indicates an invalid configuration or unreadable host or journal state.
-var ErrInvalid = netown.ErrInvalid
+var ErrInvalid error = &sharedError{netown.ErrInvalid, "sourcereturn: invalid"}
 
 // ErrConflict indicates that the host cannot establish exclusive ownership
 // of a reserved resource, or that the observed host state changed.
-var ErrConflict = netown.ErrConflict
+var ErrConflict error = &sharedError{netown.ErrConflict, "sourcereturn: reservation conflict"}
 
 // ErrDenied indicates that the source or target failed admission checks.
 var ErrDenied = errors.New("sourcereturn: dial denied")

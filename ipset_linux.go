@@ -98,7 +98,7 @@ func (e lanEndpoint) verifySet(rows []netlink.Message) error {
 		}
 	}
 	if d.Err() != nil || name != e.set || typ != setType || revision != 1 || family != netown.FamilyID(e.target.Addr().Is6()) {
-		return netown.Conflict(ErrOwnerConflict, e.set)
+		return conflict(ErrOwnerConflict, e.set)
 	}
 	return nil
 }

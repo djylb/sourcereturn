@@ -449,7 +449,7 @@ func TestForwardedConflicts(t *testing.T) {
 	} {
 		c := lanConfig("")
 		u := newInventory(Reservations{})
-		u.firewall(c, line, "table test chain translation", false)
+		u.firewall(c, netown.RuleLine{Text: line})
 		if err := u.targetConflict(c); errors.Is(err, ErrTargetConflict) != want {
 			t.Fatal(line, err)
 		}

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/mdlayher/netlink"
@@ -56,7 +57,7 @@ func Addresses(ctx context.Context, v6 bool) ([]Address, error) {
 	}
 	out := make([]Address, 0, len(rows))
 	for _, row := range rows {
-		a, e := DecodeAddress(row.Data)
+		a, e := decodeAddress(row.Data)
 		if e != nil {
 			return nil, e
 		}
@@ -67,8 +68,8 @@ func Addresses(ctx context.Context, v6 bool) ([]Address, error) {
 	return out, nil
 }
 
-// DecodeAddress decodes the payload of an address message.
-func DecodeAddress(b []byte) (Address, error) {
+// decodeAddress decodes the payload of an address message.
+func decodeAddress(b []byte) (Address, error) {
 	if len(b) < unix.SizeofIfAddrmsg {
 		return Address{}, unix.EPROTO
 	}
@@ -111,15 +112,28 @@ func AddAddress(ctx context.Context, index int, p netip.Prefix) error {
 	return changeAddress(ctx, unix.RTM_NEWADDR, netlink.Create|netlink.Excl, index, p)
 }
 
-// DeleteAddress deletes an address. It refuses with ErrOwnerConflict when
-// the kernel would delete others with it.
+// DeleteAddress deletes an address read before. It is no error when the
+// address is gone. DeleteAddress refuses with ErrOwnerConflict when the
+// address was created again since or when the kernel would delete others
+// with it.
 func DeleteAddress(ctx context.Context, a Address) error {
-	if a.Prefix.Addr().Is4() && !a.secondary() {
-		if err := a.dependents(ctx); err != nil {
+	all, err := Addresses(ctx, a.Prefix.Addr().Is6())
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(all, func(b Address) bool { return b.Index == a.Index && b.Prefix == a.Prefix })
+	if i < 0 {
+		return nil
+	}
+	if all[i].Created != a.Created {
+		return Conflict(ErrOwnerConflict, fmt.Sprintf("address %s: created again by somebody else", a.Prefix))
+	}
+	if a.Prefix.Addr().Is4() && !all[i].secondary() {
+		if err = a.dependents(all); err != nil {
 			return err
 		}
 	}
-	err := changeAddress(ctx, unix.RTM_DELADDR, 0, a.Index, a.Prefix)
+	err = changeAddress(ctx, unix.RTM_DELADDR, 0, a.Index, a.Prefix)
 	if errors.Is(err, unix.EADDRNOTAVAIL) || errors.Is(err, unix.ENODEV) {
 		return nil
 	}
@@ -128,11 +142,7 @@ func DeleteAddress(ctx context.Context, a Address) error {
 
 // dependents finds the secondary addresses that go with the first one of
 // their subnet.
-func (a Address) dependents(ctx context.Context) error {
-	all, err := Addresses(ctx, false)
-	if err != nil {
-		return err
-	}
+func (a Address) dependents(all []Address) error {
 	for _, other := range all {
 		if other.Index != a.Index || !other.secondary() || other.Prefix.Masked() != a.Prefix.Masked() {
 			continue

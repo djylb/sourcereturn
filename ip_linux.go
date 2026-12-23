@@ -14,8 +14,9 @@ import (
 	"github.com/djylb/sourcereturn/netown"
 )
 
-// Snapshot each private identity in both families, including unexpected
-// extra rules/routes. Such a snapshot cannot match the recorded owner.
+// Snapshot each private identity in both families, including own rows that
+// somebody altered. Such a snapshot cannot match the recorded owner. The
+// rows of others under the same numbers are a conflict of their own.
 func (p *ipSourceObjects) inspect(ctx context.Context) (sourceInspection, error) {
 	now := sourceInspection{used: newInventory(p.cfg.Reserved)}
 	now.used.selectLAN(p.cfg.lanOnly())
@@ -76,7 +77,7 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row n
 	if fam == "-6" {
 		family = 1
 	}
-	if p.cfg.Table != 0 && (tb == p.cfg.Table || i == returnRule && prio == p.cfg.Priority) {
+	if p.cfg.Table != 0 && (tb == p.cfg.Table || i == returnRule && prio == p.cfg.Priority) && p.carries(i, row) {
 		b, e := json.Marshal(row)
 		if e != nil {
 			return e
@@ -93,9 +94,7 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row n
 			now.conflict = e
 		}
 	} else {
-		if tb != 0 {
-			now.used.Tables[tb] = fmt.Sprintf("%s route in table %d", fam, tb)
-		}
+		now.used.UseRoute(fam, tb)
 		if row.Field("type") == "" || row.Named("type", "unicast", "1") {
 			now.used.unicast[family] = true
 		}

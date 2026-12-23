@@ -5,12 +5,28 @@ import (
 	"fmt"
 )
 
+// hostError is a sentinel that a package on top of this one can wrap in a
+// sentinel of its own. Errors of this package then match both.
+type hostError string
+
+func (e hostError) Error() string { return string(e) }
+
+// Is matches a target that wraps e.
+func (e hostError) Is(target error) bool {
+	for target = errors.Unwrap(target); target != nil; target = errors.Unwrap(target) {
+		if target == error(e) {
+			return true
+		}
+	}
+	return false
+}
+
 // ErrInvalid reports unreadable host state, an unknown tool or a damaged journal.
-var ErrInvalid = errors.New("netown: invalid")
+var ErrInvalid error = hostError("netown: invalid")
 
 // ErrConflict reports that exclusive ownership cannot be established, or
 // that the observed host state changed.
-var ErrConflict = errors.New("netown: reservation conflict")
+var ErrConflict error = hostError("netown: reservation conflict")
 
 // ReasonError is a stable diagnostic code for errors.Is.
 type ReasonError string

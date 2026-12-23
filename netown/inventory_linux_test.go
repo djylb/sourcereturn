@@ -96,7 +96,7 @@ func TestWholeMarkReservation(t *testing.T) {
 		}
 		u = NewInventory(Reservations{})
 		u.Exact = tt.exact
-		u.UseFirewall("meta mark set 0x162", "rule", false)
+		u.UseFirewall(RuleLine{Text: `meta mark set 0x162 comment "mark set 0x8000"`})
 		if got := usedMarks(u); got != tt.used {
 			t.Fatalf("write: %#x", got)
 		}

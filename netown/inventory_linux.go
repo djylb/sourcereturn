@@ -3,6 +3,7 @@
 package netown
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -30,7 +31,81 @@ type Inventory struct {
 	Before uint32
 }
 
-// NewInventory returns an inventory that holds only the reservations.
+// Scan selects what [ReadInventory] leaves out and how it reads marks.
+type Scan struct {
+	// OwnRoute and OwnRule report the caller's objects, which do not
+	// count. Nil counts all.
+	OwnRoute func(v6 bool, table uint32, row RoutingRecord) bool
+	OwnRule  func(v6 bool, priority, table uint32, row RoutingRecord) bool
+	// Exact is [Inventory.Exact].
+	Exact func(value uint32) uint32
+	// Own is the start of the owner in the caller's own announcements.
+	Own      string
+	Reserved Reservations
+}
+
+// ReadInventory reads everything that is in use in the network namespace:
+// routes and policy rules in both families, names of routing tables, the
+// rules of nftables and of the legacy tables, and what other programs
+// announced. Hold [LockAllocation] while choosing from it. An unreadable
+// part is an error, never an omission.
+func ReadInventory(ctx context.Context, s Scan) (*Inventory, error) {
+	u := NewInventory(s.Reserved)
+	u.Exact = s.Exact
+	for _, v6 := range []bool{false, true} {
+		if err := u.readRouting(ctx, v6, s); err != nil {
+			return nil, err
+		}
+	}
+	if err := u.UseTableNames(); err != nil {
+		return nil, err
+	}
+	if err := u.UseAnnounced(s.Own); err != nil {
+		return nil, err
+	}
+	if err := VisitAllRules(ctx, u.UseFirewall); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+func (u *Inventory) readRouting(ctx context.Context, v6 bool, s Scan) error {
+	rules, err := Records(ctx, v6, Rules)
+	if err != nil {
+		return err
+	}
+	var table, priority uint32
+	for _, row := range rules {
+		if table, err = row.Table(); err != nil {
+			return err
+		}
+		if priority, err = row.Number(PriorityField); err != nil {
+			return err
+		}
+		if s.OwnRule != nil && s.OwnRule(v6, priority, table, row) {
+			continue
+		}
+		if _, err = u.UseRule(FamilyArg(v6), priority, table, row); err != nil {
+			return err
+		}
+	}
+	routes, err := Records(ctx, v6, Routes)
+	if err != nil {
+		return err
+	}
+	for _, row := range routes {
+		if table, err = row.Table(); err != nil {
+			return err
+		}
+		if s.OwnRoute == nil || !s.OwnRoute(v6, table, row) {
+			u.UseRoute(FamilyArg(v6), table)
+		}
+	}
+	return nil
+}
+
+// NewInventory returns an inventory that holds only the reservations. Use
+// [ReadInventory] for the state of the host.
 func NewInventory(res Reservations) *Inventory {
 	u := &Inventory{Tables: make(map[uint32]string), Priorities: make(map[uint32]string), Before: MainPriority}
 	const caller = "caller reservation"
@@ -56,16 +131,24 @@ func (u *Inventory) UseMask(mask uint32, who string) {
 }
 
 // UseFirewall reserves the mark bits that a packet filter rule reads or
-// writes. Legacy selects the syntax of iptables-save.
-func (u *Inventory) UseFirewall(line, who string, legacy bool) {
-	mask := NFTMarkMask(line)
-	if legacy {
-		mask = LegacyMarkMask(line)
+// writes. Its comments do not count.
+func (u *Inventory) UseFirewall(line RuleLine) {
+	text := WithoutComments(line.Text, line.Saved)
+	mask := NFTMarkMask(text)
+	if line.Saved {
+		mask = LegacyMarkMask(text)
 	}
 	if mask == math.MaxUint32 && u.Exact != nil {
-		mask = markConstants(line, u.Exact)
+		mask = markConstants(text, u.Exact)
 	}
-	u.UseMask(mask, who)
+	u.UseMask(mask, line.String())
+}
+
+// UseRoute reserves the table of a route.
+func (u *Inventory) UseRoute(fam string, table uint32) {
+	if table != 0 {
+		u.Tables[table] = fmt.Sprintf("%s route in table %d", fam, table)
+	}
 }
 
 // UseRule reserves the priority, table and mark bits of a policy rule and

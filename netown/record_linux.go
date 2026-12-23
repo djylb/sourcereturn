@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -27,8 +29,8 @@ const (
 	Rules
 )
 
-// RoutingRecord holds the attributes of a route or policy rule with the names and
-// numeric values that ip -N -j prints.
+// RoutingRecord holds all attributes of a route or policy rule. The common
+// ones have the names and numeric values that ip -N -j prints.
 type RoutingRecord map[string]json.RawMessage
 
 // Field returns an attribute without quotes, empty if absent.
@@ -48,7 +50,8 @@ func (r RoutingRecord) Number(k string) (uint32, error) {
 	return uint32(n), err
 }
 
-// Records lists the routes or the policy rules of all tables.
+// Records lists the routes or the policy rules of all tables. A kernel
+// without IPv6 has none in that family.
 func Records(ctx context.Context, v6 bool, list Listing) ([]RoutingRecord, error) {
 	typ := netlink.HeaderType(unix.RTM_GETROUTE)
 	if list == Rules {
@@ -57,12 +60,19 @@ func Records(ctx context.Context, v6 bool, list Listing) ([]RoutingRecord, error
 	header := make([]byte, unix.SizeofRtMsg)
 	header[0] = FamilyID(v6)
 	rows, err := Exchange(ctx, unix.NETLINK_ROUTE, netlink.Message{Header: netlink.Header{Type: typ, Flags: netlink.Request | netlink.Dump}, Data: header})
+	if v6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP)) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	out := make([]RoutingRecord, 0, len(rows))
 	for _, row := range rows {
-		rec, e := DecodeRouting(row.Data, list)
+		// Such a kernel can also answer with the rows of other families.
+		if len(row.Data) > 0 && row.Data[0] != header[0] {
+			continue
+		}
+		rec, e := decodeRouting(row.Data, list)
 		if e != nil {
 			return nil, e
 		}
@@ -75,9 +85,17 @@ func number(v uint32) json.RawMessage { return json.RawMessage(strconv.FormatUin
 
 func quoted(v uint32) json.RawMessage { return json.RawMessage(fmt.Sprintf("%q", number(v))) }
 
-// DecodeRouting keeps the persisted numeric record format. Unknown attributes must make
-// an otherwise identical private object fail ownership verification.
-func DecodeRouting(b []byte, list Listing) (RoutingRecord, error) {
+// volatileFlags change with the state of a device or an offload, not with
+// the configuration of a route.
+const volatileFlags = unix.RTNH_F_DEAD | unix.RTNH_F_LINKDOWN | unix.RTNH_F_UNRESOLVED | unix.RTNH_F_OFFLOAD | unix.RTNH_F_TRAP |
+	unix.RTM_F_OFFLOAD | unix.RTM_F_TRAP | unix.RTM_F_OFFLOAD_FAILED
+
+// decodeRouting keeps every attribute, so that different objects never have
+// equal records. The names and values are durable in the journals of
+// callers. An attribute without a name here is kept as raw bytes under its
+// number. It makes an otherwise identical private object fail the
+// verification of its owner.
+func decodeRouting(b []byte, list Listing) (RoutingRecord, error) {
 	if len(b) < unix.SizeofRtMsg {
 		return nil, unix.EPROTO
 	}
@@ -86,33 +104,99 @@ func DecodeRouting(b []byte, list Listing) (RoutingRecord, error) {
 		return nil, err
 	}
 	r := RoutingRecord{"table": quoted(uint32(b[4]))}
+	if b[3] != 0 {
+		r["tos"] = number(uint32(b[3]))
+	}
 	flags := binary.NativeEndian.Uint32(b[8:])
 	if list == Rules {
-		flags &^= unix.FIB_RULE_IIF_DETACHED
-		if b[7] != unix.FR_ACT_TO_TBL || b[5] != 0 || b[6] != 0 || flags != 0 {
-			r["not"] = number(flags)
-		}
-		r["src"] = json.RawMessage(`"all"`)
-		r[PriorityField] = number(0)
-		for d.Next() {
+		r.rule(b, flags&^unix.FIB_RULE_IIF_DETACHED, d)
+	} else {
+		r.route(b, flags&^volatileFlags, d)
+	}
+	return r, d.Err()
+}
+
+func (r RoutingRecord) rule(b []byte, flags uint32, d *netlink.AttributeDecoder) {
+	if b[7] != unix.FR_ACT_TO_TBL || b[5] != 0 || b[6] != 0 || flags != 0 {
+		r["not"] = number(flags)
+	}
+	if b[7] != unix.FR_ACT_TO_TBL {
+		r["action"] = number(uint32(b[7]))
+	}
+	r["src"] = json.RawMessage(`"all"`)
+	if b[2] != 0 {
+		r["src"] = prefix(b[0], nil, b[2])
+	}
+	if b[1] != 0 {
+		r["dst"] = prefix(b[0], nil, b[1])
+	}
+	r[PriorityField] = number(0)
+	for d.Next() {
+		switch d.Type() {
+		case unix.FRA_SRC:
+			r["src"] = prefix(b[0], d.Bytes(), b[2])
+		case unix.FRA_DST:
+			r["dst"] = prefix(b[0], d.Bytes(), b[1])
+		default:
 			r.ruleAttr(d)
 		}
-	} else {
-		r["type"] = quoted(uint32(b[7]))
-		r["protocol"] = quoted(uint32(b[5]))
-		r["flags"] = json.RawMessage("[]")
-		r["dst"] = json.RawMessage(`"default"`)
-		if b[6] != 0 {
-			r["scope"] = quoted(uint32(b[6]))
-		}
-		for d.Next() {
+	}
+}
+
+func (r RoutingRecord) route(b []byte, flags uint32, d *netlink.AttributeDecoder) {
+	r["type"] = quoted(uint32(b[7]))
+	r["protocol"] = quoted(uint32(b[5]))
+	r["flags"] = json.RawMessage("[]")
+	if flags != 0 {
+		r["flags"] = json.RawMessage(fmt.Sprintf("[%d]", flags))
+	}
+	r["dst"] = json.RawMessage(`"default"`)
+	if b[1] != 0 {
+		r["dst"] = prefix(b[0], nil, b[1])
+	}
+	if b[2] != 0 {
+		r["from"] = prefix(b[0], nil, b[2])
+	}
+	if b[6] != 0 {
+		r["scope"] = quoted(uint32(b[6]))
+	}
+	for d.Next() {
+		switch d.Type() {
+		case unix.RTA_DST:
+			r["dst"] = prefix(b[0], d.Bytes(), b[1])
+		case unix.RTA_SRC:
+			r["from"] = prefix(b[0], d.Bytes(), b[2])
+		default:
 			r.routeAttr(d)
 		}
 	}
-	if b[1] != 0 || b[2] != 0 || b[3] != 0 || flags != 0 {
-		r["extra"] = number(1)
+}
+
+// prefix names a network. Without an address it is the one of zeros.
+func prefix(family byte, addr []byte, bits byte) json.RawMessage {
+	a, ok := netip.AddrFromSlice(addr)
+	if !ok {
+		a = netip.IPv4Unspecified()
+		if family == unix.AF_INET6 {
+			a = netip.IPv6Unspecified()
+		}
 	}
-	return r, d.Err()
+	return json.RawMessage(strconv.Quote(a.String() + "/" + strconv.Itoa(int(bits))))
+}
+
+// raw keeps an attribute whose meaning is not known.
+func (r RoutingRecord) raw(d *netlink.AttributeDecoder) {
+	r[fmt.Sprintf("attribute %d", d.Type())] = json.RawMessage(fmt.Sprintf(`"%x"`, d.Bytes()))
+}
+
+// address keeps an attribute that holds one address.
+func (r RoutingRecord) address(name string, d *netlink.AttributeDecoder) {
+	a, ok := netip.AddrFromSlice(d.Bytes())
+	if !ok {
+		r.raw(d)
+		return
+	}
+	r[name] = json.RawMessage(strconv.Quote(a.String()))
 }
 
 func (r RoutingRecord) ruleAttr(d *netlink.AttributeDecoder) {
@@ -125,18 +209,22 @@ func (r RoutingRecord) ruleAttr(d *netlink.AttributeDecoder) {
 		r["protocol"] = quoted(uint32(d.Uint8()))
 	case unix.FRA_IIFNAME:
 		r["iif"] = json.RawMessage(strconv.Quote(d.String()))
+	case unix.FRA_OIFNAME:
+		r["oif"] = json.RawMessage(strconv.Quote(d.String()))
 	case unix.FRA_FWMARK:
 		r["fwmark"] = json.RawMessage(fmt.Sprintf(`"%#x"`, d.Uint32()))
 	case unix.FRA_FWMASK:
 		if mask := d.Uint32(); mask != math.MaxUint32 {
 			r["fwmask"] = json.RawMessage(fmt.Sprintf(`"%#x"`, mask))
 		}
+	case unix.FRA_GOTO:
+		r["goto"] = number(d.Uint32())
 	case unix.FRA_SUPPRESS_PREFIXLEN:
-		if d.Uint32() != math.MaxUint32 {
-			r["extra"] = number(1)
+		if n := d.Uint32(); n != math.MaxUint32 {
+			r["suppress_prefixlength"] = number(n)
 		}
 	default:
-		r["extra"] = number(1)
+		r.raw(d)
 	}
 }
 
@@ -153,13 +241,19 @@ func (r RoutingRecord) routeAttr(d *netlink.AttributeDecoder) {
 		} else {
 			r["dev"] = number(idx)
 		}
+	case unix.RTA_GATEWAY:
+		r.address("gateway", d)
+	case unix.RTA_PREFSRC:
+		r.address("prefsrc", d)
 	case unix.RTA_PREF:
-		if d.Uint8() == 0 {
+		pref := d.Uint8()
+		r["pref"] = quoted(uint32(pref))
+		if pref == 0 {
 			r["pref"] = json.RawMessage(`"medium"`)
 		}
 	case unix.RTA_CACHEINFO: // Volatile usage statistics.
 	default:
-		r["extra"] = number(1)
+		r.raw(d)
 	}
 }
 

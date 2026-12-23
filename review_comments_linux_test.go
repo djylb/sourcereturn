@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 func TestReviewFirewallCommentsDoNotClaimResources(t *testing.T) {
@@ -24,7 +26,7 @@ func TestReviewFirewallCommentsDoNotClaimResources(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			u := newInventory(Reservations{})
-			u.firewall(cfg, tt.line, "test rule", tt.legacy)
+			u.firewall(cfg, netown.RuleLine{Text: tt.line, Saved: tt.legacy})
 			if err := u.MarkError(1); err != nil {
 				t.Errorf("comment claimed a mark bit: %v", err)
 			}
@@ -47,7 +49,7 @@ func TestReviewFirewallCommentKeepsRealRule(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			u := newInventory(Reservations{})
-			u.firewall(cfg, tt.line, "test rule", tt.legacy)
+			u.firewall(cfg, netown.RuleLine{Text: tt.line, Saved: tt.legacy})
 			if err := u.MarkError(4); !errors.Is(err, ErrMarkInUse) {
 				t.Errorf("active mark operation was discarded: %v", err)
 			}
@@ -67,7 +69,7 @@ func BenchmarkReviewFirewallScan(b *testing.B) {
 			u := newInventory(Reservations{})
 			b.ReportAllocs()
 			for b.Loop() {
-				u.firewall(Config{}, tt.line, "test rule", false)
+				u.firewall(Config{}, netown.RuleLine{Text: tt.line})
 			}
 		})
 	}

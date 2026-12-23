@@ -44,7 +44,7 @@ func TestVisitSavedRules(t *testing.T) {
 }
 
 func TestFlowIdentity(t *testing.T) {
-	if _, err := DecodeFlow([]byte{0, 0, 0, 0, 1}); err == nil {
+	if _, err := decodeFlow([]byte{0, 0, 0, 0, 1}); err == nil {
 		t.Fatal("truncated connection record")
 	}
 	encode := func(id bool) []byte {
@@ -76,12 +76,12 @@ func TestFlowIdentity(t *testing.T) {
 		}
 		return append(make([]byte, nfHeaderSize), b...)
 	}
-	f, err := DecodeFlow(encode(true))
+	f, err := decodeFlow(encode(true))
 	if err != nil || f.Source.String() != "192.0.2.1:1000" || f.Target.String() != "192.0.2.2:53" || f.Zone != 9 || f.Mark != 6 || f.Protocol != unix.IPPROTO_UDP {
 		t.Fatal(f, err)
 	}
 	// Without the kernel's identity another connection could be hit.
-	if f, err = DecodeFlow(encode(false)); err != nil {
+	if f, err = decodeFlow(encode(false)); err != nil {
 		t.Fatal(err)
 	}
 	if err = f.Delete(context.Background()); !errors.Is(err, unix.EPROTO) {

@@ -59,6 +59,14 @@ func testAddresses(t *testing.T) {
 		if err = netown.DeleteAddress(ctx, *a); err != nil {
 			t.Fatal("already gone", err)
 		}
+		// The same address again is another one. The kernel's time stamp
+		// has steps of ten milliseconds.
+		time.Sleep(50 * time.Millisecond)
+		run("ip", "addr", "add", text, "dev", "own0")
+		if err = netown.DeleteAddress(ctx, *a); !errors.Is(err, netown.ErrOwnerConflict) || findAddress(ctx, t, p) == nil {
+			t.Fatal("removed the address of somebody else", err)
+		}
+		run("ip", "addr", "del", text, "dev", "own0")
 	}
 	first, second := netip.MustParsePrefix("192.0.2.1/24"), netip.MustParsePrefix("192.0.2.2/24")
 	for _, p := range []netip.Prefix{first, second} {

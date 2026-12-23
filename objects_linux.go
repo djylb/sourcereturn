@@ -46,7 +46,12 @@ type objectDriver interface {
 	add(ctx context.Context, kind int, partial string, wrote *bool) error
 	remove(ctx context.Context, kind int, snapshot string) error
 	owns(kind int, snapshot string) bool
+	remains(kind int, recorded, current string) bool
 }
+
+// partialChains stands for a part of the private chains of iptables. The
+// removal compares each chain and jump itself.
+const partialChains = "private chains"
 
 type sourceJournal struct {
 	Previous  *previousPlan
@@ -125,7 +130,7 @@ func (now *sourceInspection) observation() netown.Observation[int] {
 		}
 	}
 	if now.partial {
-		out.Partial[returnNFT] = now.objects[returnNFT]
+		out.Partial[returnNFT] = partialChains
 	}
 	return out
 }
@@ -140,8 +145,8 @@ func (r *returnObjects) Remove(ctx context.Context, i int, snapshot string) erro
 
 func (r *returnObjects) Owns(i int, snapshot string) bool { return r.driver.owns(i, snapshot) }
 
-func (*returnObjects) Residue(i int, recorded, current string) bool {
-	return i == returnNFT && netown.FlushedTable(recorded, current)
+func (r *returnObjects) Remains(i int, recorded, current string) bool {
+	return r.driver.remains(i, recorded, current)
 }
 
 func (r *returnObjects) Owned(i int) string              { return r.state.objects()[i] }

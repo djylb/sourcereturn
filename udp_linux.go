@@ -282,7 +282,7 @@ func (h *linuxSourceHost) authorizeTargets(ctx context.Context, t, kept Targets)
 		}
 		for _, ap := range g.targets {
 			if device, _ := c.lan(g.protocol, ap); device != "" && device != g.device {
-				return netown.Conflict(ErrTargetConflict, fmt.Sprintf("%s %s reserved on %s until Close, reopen to move it", g.protocol, ap, device))
+				return conflict(ErrTargetConflict, fmt.Sprintf("%s %s reserved on %s until Close, reopen to move it", g.protocol, ap, device))
 			}
 			if !c.targets().allows(g.protocol, ap, g.device) {
 				grow = true

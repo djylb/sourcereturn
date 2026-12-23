@@ -14,7 +14,8 @@ type Observation[K comparable] struct {
 	// and kernel handles. An absent object has no entry.
 	Objects map[K]string
 	// Partial holds the readable remains of an object that was installed
-	// or removed in part. Such an object has no entry in Objects.
+	// or removed in part, never empty. Such an object has no entry in
+	// Objects.
 	Partial map[K]string
 	// Conflict forbids an installation. It never hides the objects,
 	// because those must still be released.
@@ -34,11 +35,16 @@ type Driver[K comparable] interface {
 	// any. It sets wrote after the first change, even if it fails later.
 	Add(ctx context.Context, key K, partial string, wrote *bool) error
 	Remove(ctx context.Context, key K, snapshot string) error
-	// Owns verifies every attribute of a snapshot against the plan.
+	// Owns verifies every attribute of a snapshot against the plan. After
+	// a crash it alone decides whether an object without a recorded
+	// snapshot is removed. The plan should therefore put something into
+	// the object that nobody else writes, such as a token.
 	Owns(key K, snapshot string) bool
-	// Residue reports whether current is what an unrelated reload left of
-	// the recorded object, so that it may be removed and built again.
-	Residue(key K, recorded, current string) bool
+	// Remains reports whether current, which differs from the recorded
+	// snapshot, is certainly what is left of the owner's object: a part
+	// of an installation or removal, or the shell that an unrelated
+	// reload leaves. Only then is it removed. In doubt it is foreign.
+	Remains(key K, recorded, current string) bool
 }
 
 // Record is the durable state of a [Ledger].
@@ -56,8 +62,10 @@ type Record[K comparable] interface {
 }
 
 // Ledger installs, verifies and removes objects one by one. An intent is
-// durable before each creation, and only a snapshot equal to the recorded
-// one is ever removed.
+// durable before each creation. An object is only removed when it equals
+// the recorded snapshot, when the driver recognizes it as the remains of the
+// recorded object, or when its creation was interrupted before the readback and
+// the driver verifies that it is the owner's.
 type Ledger[K comparable] struct {
 	Driver Driver[K]
 	Record Record[K]
@@ -214,14 +222,14 @@ func (l *Ledger[K]) remove(ctx context.Context, key K) error {
 	}
 	now, recorded := observed.Objects[key], l.Record.Owned(key)
 	remains, partial := observed.Partial[key]
-	complete := !partial && !l.Driver.Residue(key, recorded, now)
 	if partial {
 		now = remains
 	}
-	switch {
-	case now == "" && complete:
+	if now == "" {
 		return nil
-	case complete && now != recorded && (!l.pending(key) || !l.Driver.Owns(key, now)):
+	}
+	unacknowledged := !partial && l.pending(key) && l.Driver.Owns(key, now)
+	if now != recorded && !unacknowledged && !l.Driver.Remains(key, recorded, now) {
 		return l.conflict(key, "retained due to unverified owner or content")
 	}
 	if err = l.Driver.Remove(ctx, key, now); err != nil {

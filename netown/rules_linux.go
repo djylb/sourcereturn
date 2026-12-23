@@ -258,9 +258,9 @@ func transferMask(args []string) uint32 {
 	return used
 }
 
-// RuleName replaces a name with unusual characters by a question mark.
+// ruleName replaces a name with unusual characters by a question mark.
 // Only system object identifiers belong in diagnostics returned to callers.
-func RuleName(s string) string {
+func ruleName(s string) string {
 	for _, r := range s {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-.", r) {
 			continue
@@ -372,6 +372,8 @@ type RuleLine struct {
 	// Text is the line itself. For a legacy table it is in lower case.
 	Text   string
 	Handle uint64
+	// Saved marks a line in the syntax of iptables-save.
+	Saved bool
 }
 
 // String names the position. It quotes no rule content.
@@ -397,12 +399,12 @@ func VisitRules(raw string, visit func(RuleLine)) {
 			at = RuleLine{Table: "?"}
 			family, rest, _ := strings.Cut(header, " ")
 			if name, _, found := strings.Cut(rest, " "); found {
-				at.Family, at.Table = family, RuleName(name)
+				at.Family, at.Table = family, ruleName(name)
 			}
 		}
 		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "chain "); ok {
 			word, _, _ := strings.Cut(name, " ")
-			at.Chain = RuleName(word)
+			at.Chain = ruleName(word)
 		}
 		at.Handle = 0
 		if _, number, ok := strings.Cut(line, "# handle "); ok {
@@ -412,6 +414,50 @@ func VisitRules(raw string, visit func(RuleLine)) {
 		at.Text = line
 		visit(at)
 	}
+}
+
+// VisitAllRules calls visit for each line of nftables and of the loaded
+// legacy tables. A host that has rules but no tool to read them is an error.
+func VisitAllRules(ctx context.Context, visit func(RuleLine)) error {
+	raw, err := ListRules(ctx)
+	if err == nil {
+		VisitRules(raw, visit)
+	} else if errors.Is(err, ErrToolMissing) {
+		err = visitWithoutTool(ctx, visit, err)
+	}
+	if err != nil {
+		return err
+	}
+	return VisitLegacyRules(ctx, visit)
+}
+
+// visitWithoutTool reads nftables through the compatible iptables, on a
+// host that has only this one.
+func visitWithoutTool(ctx context.Context, visit func(RuleLine), missing error) error {
+	for _, tool := range []string{"iptables-nft-save", "ip6tables-nft-save"} {
+		raw, err := Command(ctx, "", tool)
+		if errors.Is(err, ErrToolMissing) {
+			if loaded, statErr := nftablesLoaded(); statErr != nil || loaded {
+				return errors.Join(missing, statErr)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		VisitSavedRules(raw, tool, visit)
+	}
+	return nil
+}
+
+// nftablesLoaded reports whether anything on the host can use nftables.
+// The kernel loads its part with the first table.
+func nftablesLoaded() (bool, error) {
+	_, err := os.Stat("/sys/module/nf_tables")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // VisitLegacyRules calls visit for each line of the loaded legacy tables,
@@ -452,15 +498,15 @@ func legacyTool(ctx context.Context, name string) bool {
 
 // VisitSavedRules calls visit for each line that iptables-save printed.
 func VisitSavedRules(raw, tool string, visit func(RuleLine)) {
-	at := RuleLine{Family: tool, Table: "?"}
+	at := RuleLine{Family: tool, Table: "?", Saved: true}
 	for line := range strings.Lines(strings.ToLower(raw)) {
 		if v, ok := strings.CutPrefix(line, "*"); ok {
-			at.Table = RuleName(strings.TrimSpace(v))
+			at.Table = ruleName(strings.TrimSpace(v))
 		}
 		at.Chain = "?"
 		if v, ok := strings.CutPrefix(line, "-a "); ok {
 			word, _, _ := strings.Cut(v, " ")
-			at.Chain = RuleName(word)
+			at.Chain = ruleName(word)
 		}
 		at.Text = line
 		visit(at)

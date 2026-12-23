@@ -88,8 +88,8 @@ func (f *Flow) decodeTuple(d *netlink.AttributeDecoder) error {
 	return d.Err()
 }
 
-// DecodeFlow decodes one message of a connection listing.
-func DecodeFlow(b []byte) (Flow, error) {
+// decodeFlow decodes one message of a connection listing.
+func decodeFlow(b []byte) (Flow, error) {
 	var f Flow
 	if len(b) < nfHeaderSize {
 		return f, unix.EPROTO
@@ -167,7 +167,7 @@ func streamFlows(ctx context.Context, raw syscall.RawConn, seq, bit uint32, visi
 			case unix.NLMSG_ERROR, unix.NLMSG_DONE:
 				return dumpResult(row)
 			case ctUpdate:
-				f, e := DecodeFlow(row.Data)
+				f, e := decodeFlow(row.Data)
 				if e != nil {
 					return e
 				}

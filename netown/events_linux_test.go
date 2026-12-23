@@ -40,12 +40,12 @@ func TestEventRecovery(t *testing.T) {
 			return unix.EIO
 		}}
 		next := &eventFixture{read: func() error { cancel(); return net.ErrClosed }}
-		err := ListenEvents(ctx, first, ch, time.Second, func() EventSocket {
+		err := ListenEvents(ctx, first, ch, time.Second, func() (EventSocket, error) {
 			opens++
 			if opens == 1 {
-				return nil
+				return nil, unix.EPERM
 			}
-			return next
+			return next, nil
 		})
 		synctest.Wait()
 		if err != nil || reads != 2 || opens != 2 || !first.closed || !next.closed {
@@ -55,15 +55,32 @@ func TestEventRecovery(t *testing.T) {
 }
 
 func TestEventFilter(t *testing.T) {
-	vm, err := bpf.NewVM(EventFilter())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for op, wake := range map[uint16]bool{unix.NFT_MSG_DELSETELEM: false, unix.NFT_MSG_NEWSETELEM: false, unix.NFT_MSG_NEWGEN: false, unix.NFT_MSG_DELSET: true, unix.NFT_MSG_DELRULE: true} {
-		data := make([]byte, unix.NLMSG_HDRLEN)
-		binary.NativeEndian.PutUint16(data[4:], unix.NFNL_SUBSYS_NFTABLES<<8|op)
-		if n, e := vm.Run(data); e != nil || (n != 0) != wake {
-			t.Fatal(op, n, e)
+	const nft = unix.NFNL_SUBSYS_NFTABLES << 8
+	for kind, types := range map[EventKind]map[uint16]bool{
+		FirewallEvents: {nft | unix.NFT_MSG_DELSETELEM: false, nft | unix.NFT_MSG_NEWSETELEM: false, nft | unix.NFT_MSG_NEWGEN: false, nft | unix.NFT_MSG_DELSET: true, nft | unix.NFT_MSG_DELRULE: true},
+		RoutingEvents:  {unix.RTM_NEWADDR: false, unix.RTM_NEWROUTE: false, unix.RTM_NEWRULE: false, unix.RTM_DELADDR: true, unix.RTM_DELROUTE: true, unix.RTM_DELRULE: true, unix.RTM_DELLINK: true},
+	} {
+		vm, err := bpf.NewVM(kind.filter())
+		if err != nil {
+			t.Fatal(err)
 		}
+		for op, wake := range types {
+			data := make([]byte, unix.NLMSG_HDRLEN)
+			binary.NativeEndian.PutUint16(data[4:], op)
+			if n, e := vm.Run(data); e != nil || (n != 0) != wake {
+				t.Fatal(kind, op, n, e)
+			}
+			if got := removal(netlink.Message{Header: netlink.Header{Type: netlink.HeaderType(op)}}); got != wake {
+				t.Fatal(kind, op, got)
+			}
+		}
+	}
+	link := netlink.Message{Header: netlink.Header{Type: unix.RTM_NEWLINK}, Data: make([]byte, unix.SizeofIfInfomsg)}
+	if !removal(link) {
+		t.Fatal("the routes of a link that is down are gone")
+	}
+	binary.NativeEndian.PutUint32(link.Data[8:], unix.IFF_UP)
+	if removal(link) {
+		t.Fatal("link up")
 	}
 }

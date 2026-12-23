@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 // Valid rule metadata must not alter the resource reservation of its rule.
@@ -20,7 +22,7 @@ func FuzzReviewFirewallCommentSemantics(f *testing.F) {
 		bit := uint32(1) << (shift % 32)
 		base := fmt.Sprintf("meta mark set meta mark | %#x", bit)
 		u := newInventory(Reservations{})
-		u.firewall(Config{}, base+" comment "+strconv.Quote(comment), "rule", false)
+		u.firewall(Config{}, netown.RuleLine{Text: base + " comment " + strconv.Quote(comment)})
 		for i, owner := range u.Marks {
 			if (owner != "") != (uint32(1)<<i == bit) {
 				t.Fatalf("comment changed bit %d reservation", i)

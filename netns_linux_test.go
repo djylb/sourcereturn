@@ -23,16 +23,18 @@ import (
 )
 
 const (
-	updatesSuite = "updates"
-	reviewSuite  = "review"
-	forgetSuite  = "forget"
-	addressSuite = "address"
-	reloadSuite  = "reload"
-	guardSuite   = "guard"
-	nftTool      = "nft"
-	lanSuite     = "lan"
-	clientIPv4   = "192.0.2.2"
-	clientIPv6   = "2001:db8::2"
+	updatesSuite   = "updates"
+	reviewSuite    = "review"
+	forgetSuite    = "forget"
+	addressSuite   = "address"
+	collisionSuite = "collision"
+	reloadSuite    = "reload"
+	guardSuite     = "guard"
+	nftTool        = "nft"
+	lanSuite       = "lan"
+	ruleKind       = "rule"
+	clientIPv4     = "192.0.2.2"
+	clientIPv6     = "2001:db8::2"
 )
 
 // The parent only launches unshare. Check its namespace inode again inside
@@ -46,7 +48,7 @@ func TestNetworkNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getenv("SOURCERETURN_PARENT_NS") == "" {
-		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, updatesSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft", forgetSuite, addressSuite} {
+		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, updatesSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft", forgetSuite, addressSuite, collisionSuite} {
 			t.Run(suite, func(t *testing.T) { runIsolated(t, ns, suite) })
 		}
 		return
@@ -86,6 +88,8 @@ func runSuite(t *testing.T, ns, suite string) {
 		testForget(t)
 	case suite == addressSuite:
 		testAddresses(t)
+	case suite == collisionSuite:
+		testCollision(t)
 	case suite == reloadSuite:
 		testReload(t)
 	case suite == updatesSuite:
@@ -184,7 +188,7 @@ func testTCP(ctx context.Context, t *testing.T, cfg Config, pid string, run func
 func assertRoutingReleased(t *testing.T, run func(string, ...string) string) {
 	t.Helper()
 	for _, family := range []string{"-4", "-6"} {
-		for _, kind := range []string{routeKind, "rule"} {
+		for _, kind := range []string{routeKind, ruleKind} {
 			args := []string{family, kind, "show"}
 			if kind == routeKind {
 				args = append(args, "table", "all")

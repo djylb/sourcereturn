@@ -196,7 +196,7 @@ func (h *linuxSourceHost) resumeGrowth(ctx context.Context) error {
 	current := now.objects[returnNFT]
 	if !p.owns(returnNFT, current) {
 		if current != "" && current != h.state.Owned[returnNFT] {
-			return netown.Conflict(ErrOwnerConflict, "changed firewall during expansion")
+			return conflict(ErrOwnerConflict, "changed firewall during expansion")
 		}
 		if err = p.replaceFirewall(ctx, current); err != nil {
 			return netown.MutationError(err)

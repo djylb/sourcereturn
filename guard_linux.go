@@ -79,7 +79,7 @@ func (g udpGuard) owns(snapshot string) bool {
 	return g.Token != "" && netown.NFTHandles(snapshot) && netown.NormalizeNFT(snapshot) == netown.NormalizeNFT(g.table())
 }
 
-func guardConflict() error { return netown.Conflict(ErrOwnerConflict, "inet "+guardName) }
+func guardConflict() error { return conflict(ErrOwnerConflict, "inet "+guardName) }
 
 func deleteTable(snapshot string) (string, error) {
 	if snapshot == "" {
@@ -107,7 +107,7 @@ func (j *sourceJournal) batch(now sourceInspection, next *udpChange) (string, er
 	if next.Live {
 		current := now.objects[returnNFT]
 		if current == "" || current != j.Owned[returnNFT] {
-			return "", netown.Conflict(ErrOwnerConflict, "nft table")
+			return "", conflict(ErrOwnerConflict, "nft table")
 		}
 		remove, e := deleteTable(current)
 		if e != nil {
@@ -178,7 +178,7 @@ func (h *linuxSourceHost) resolveNFT(ctx context.Context) (bool, error) {
 			plan.cfg.DedicatedUDP = next.Targets
 			actual := now.objects[returnNFT]
 			if actual != "" && !plan.ownsNFT(actual) {
-				return false, netown.Conflict(ErrOwnerConflict, "nft table")
+				return false, conflict(ErrOwnerConflict, "nft table")
 			}
 			j.Config = plan.cfg
 			j.Owned[returnNFT] = actual

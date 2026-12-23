@@ -7,7 +7,6 @@ import (
 	"math"
 	"net"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/djylb/sourcereturn/netown"
@@ -86,10 +85,9 @@ func (p *ipSourceObjects) encodeRoute(m *netlink.Message, a *netlink.AttributeEn
 	if err != nil || lo.Index != 1 {
 		return unix.ENODEV
 	}
-	metric, _ := strconv.ParseUint(p.token[:8], 16, 32)
 	a.Uint32(unix.RTA_TABLE, p.cfg.Table)
 	a.Uint32(unix.RTA_OIF, 1)
-	a.Uint32(unix.RTA_PRIORITY, uint32(metric)|1)
+	a.Uint32(unix.RTA_PRIORITY, p.metric())
 	return nil
 }
 

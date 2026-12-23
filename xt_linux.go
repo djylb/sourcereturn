@@ -204,13 +204,13 @@ func (c xtChain) inspect(raw string) (chainState, error) {
 			fallthrough
 		default:
 			if strings.Contains(line, "-j "+c.name) || strings.Contains(line, "-g "+c.name) {
-				return found, netown.Conflict(ErrOwnerConflict, c.name)
+				return found, conflict(ErrOwnerConflict, c.name)
 			}
 		}
 	}
 	found.empty = found.present && len(rules) == 0 && len(c.rules) > 0
 	if found.present && !found.empty && !slices.Equal(rules, c.rules) {
-		return found, netown.Conflict(ErrOwnerConflict, c.name+" contents")
+		return found, conflict(ErrOwnerConflict, c.name+" contents")
 	}
 	return found, nil
 }
@@ -357,12 +357,14 @@ func (p *ipSourceObjects) xtAction(ctx context.Context, op string, now *sourceIn
 	}
 	return nil
 }
+
 func (p *ipSourceObjects) scanXT(raw, tool string, u *inventory) {
-	if u != nil {
-		for line := range strings.Lines(raw) {
-			if p.token == "" || !strings.Contains(line, p.token[:16]) {
-				u.firewall(p.cfg, line, tool, true)
-			}
-		}
+	if u == nil {
+		return
 	}
+	netown.VisitSavedRules(raw, tool+"-save", func(line netown.RuleLine) {
+		if p.token == "" || !strings.Contains(line.Text, p.token[:16]) {
+			u.firewall(p.cfg, line)
+		}
+	})
 }

@@ -44,6 +44,8 @@ func (f *returnFixture) add(_ context.Context, i int, _ string, _ *bool) error {
 }
 func (*returnFixture) owns(_ int, s string) bool { return s == fixtureOwned }
 
+func (*returnFixture) remains(int, string, string) bool { return false }
+
 func (f *returnFixture) remove(_ context.Context, i int, want string) error {
 	if f.now[i] != want {
 		return ErrConflict

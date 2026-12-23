@@ -27,8 +27,8 @@ func TestChoiceAndProof(t *testing.T) {
 	if err := u.rule(rule, "-6", 2, 3, true); err != nil {
 		t.Fatal(err)
 	}
-	u.firewall(Config{}, "ct mark set ct mark | 0x4", "nft", false)
-	u.firewall(Config{}, "-j CONNMARK --restore-mark --ctmask 8 --nfmask 16", "legacy", true)
+	u.firewall(Config{}, netown.RuleLine{Text: "ct mark set ct mark | 4"})
+	u.firewall(Config{}, netown.RuleLine{Text: "-j CONNMARK --restore-mark --ctmask 8 --nfmask 16", Saved: true})
 	u.UseMask(32, "conntrack")
 	want := Resources{Table: 29100, Priority: 3, MarkBit: 1 << 29}
 	got, err := u.choose(Config{}, Resources{})
@@ -47,7 +47,7 @@ func TestChoiceAndProof(t *testing.T) {
 	}
 	for _, line := range []string{"meta mark set ct mark", "ct mark set 0", "ct zone set 3", "meta mark vmap @values", "xt match foo"} {
 		u = newInventory(Reservations{})
-		u.firewall(Config{}, line, "nft chain test handle 7", false)
+		u.firewall(Config{}, netown.RuleLine{Text: line, Handle: 7})
 		_, err = u.choose(Config{}, last)
 		var detail *CheckError
 		if !errors.Is(err, ErrMarkInUse) || !errors.Is(err, ErrConflict) || !errors.As(err, &detail) || !strings.Contains(detail.Object, "handle 7") {
@@ -78,7 +78,7 @@ func TestDiagnosticReasons(t *testing.T) {
 func TestFirewallConflictIsPerTarget(t *testing.T) {
 	c := systemConfig("")
 	u := newInventory(c.Reserved)
-	u.firewall(c, "dnat ip to 192.0.2.1:8080", "rule", false)
+	u.firewall(c, netown.RuleLine{Text: "dnat ip to 192.0.2.1:8080"})
 	if !errors.Is(u.blocked[endpoint{tcpProtocol, c.DedicatedTCP[0]}], ErrTargetConflict) || u.blocked[endpoint{tcpProtocol, c.DedicatedTCP[1]}] != nil {
 		t.Fatal(u.blocked)
 	}
@@ -88,7 +88,7 @@ func TestUDPPortIsolation(t *testing.T) {
 	c := systemConfig("")
 	c.DedicatedUDP = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:9000")}
 	u := newInventory(c.Reserved)
-	u.firewall(c, "udp dport 53 dnat ip to 192.0.2.3:9000", "rule", false)
+	u.firewall(c, netown.RuleLine{Text: "udp dport 53 dnat ip to 192.0.2.3:9000"})
 	if !errors.Is(u.blocked[endpoint{udpProtocol, c.DedicatedUDP[0]}], ErrTargetConflict) {
 		t.Fatal("DNAT to same dedicated UDP port on another address")
 	}

@@ -238,7 +238,7 @@ func TestTemporaryReadback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if netown.Temporary(netown.Conflict(ErrOwnerConflict, "foreign chain")) {
+	if netown.Temporary(conflict(ErrOwnerConflict, "foreign chain")) {
 		t.Fatal("foreign content")
 	}
 }

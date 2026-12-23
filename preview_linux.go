@@ -50,7 +50,7 @@ func preview(ctx context.Context, c Config, sources []netip.Addr) (Report, error
 // Installation and recovery then inspect the selected identities exactly.
 func evaluate(ctx context.Context, c Config, last sourceJournal, sources []netip.Addr) Report {
 	if c.Firewall != "" && last.Guard.Token != "" {
-		return Report{Shared: netown.Conflict(ErrTargetConflict, "retained native UDP guard requires nftables until explicitly removed")}
+		return Report{Shared: conflict(ErrTargetConflict, "retained native UDP guard requires nftables until explicitly removed")}
 	}
 	scan := c
 	scan.Table, scan.Priority, scan.MarkBit = 0, 0, 0
@@ -80,6 +80,12 @@ func evaluate(ctx context.Context, c Config, last sourceJournal, sources []netip
 func (u *inventory) external(ctx context.Context, c Config, active bool) error {
 	if err := u.UseTableNames(); err != nil {
 		return err
+	}
+	if !active {
+		// Later on, others respect the own announcement.
+		if err := u.UseAnnounced(""); err != nil {
+			return err
+		}
 	}
 	if c.Firewall != "" {
 		return nil
@@ -157,11 +163,11 @@ func (u *inventory) targetChecks(ctx context.Context, ap netip.AddrPort, protoco
 	base := errors.Join(probe, u.blocked[endpoint{protocol, ap}])
 	if lan != "" {
 		if assigned(addrs, ap.Addr()) {
-			base = errors.Join(base, netown.Conflict(ErrTargetConflict, ap.String()))
+			base = errors.Join(base, conflict(ErrTargetConflict, ap.String()))
 		}
 		base = errors.Join(base, checkLAN(ctx, netip.Addr{}, ap, protocol, Resources{}, lan))
 	} else if !assigned(addrs, ap.Addr()) {
-		base = errors.Join(base, netown.Conflict(ErrNotLocal, ap.String()))
+		base = errors.Join(base, conflict(ErrNotLocal, ap.String()))
 	}
 	var checks []TargetCheck
 	for _, src := range sources {
@@ -190,7 +196,7 @@ func previewClaims(dir string) error {
 		return err
 	}
 	if claimed {
-		return netown.Conflict(ErrOwnerConflict, "network namespace")
+		return conflict(ErrOwnerConflict, "network namespace")
 	}
 	if dir == "" {
 		return nil

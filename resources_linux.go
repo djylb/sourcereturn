@@ -11,6 +11,11 @@ import (
 	"github.com/djylb/sourcereturn/netown"
 )
 
+// conflict returns a [CheckError] that also matches [ErrConflict].
+func conflict(reason ReasonError, object string) error {
+	return &CheckError{Reason: reason, Object: object, Err: ErrConflict}
+}
+
 // Collect all foreign users in one pass, including references to empty
 // tables. An installed driver's private objects are compared separately,
 // byte for byte, with its journal.
@@ -57,15 +62,16 @@ func earlierNAT(line string) bool {
 	}
 }
 
-func (u *inventory) firewall(c Config, line, who string, legacy bool) {
-	line = netown.WithoutComments(line, legacy)
-	if !legacy && len(c.Forwarded) != 0 && earlierNAT(line) {
+func (u *inventory) firewall(c Config, rule netown.RuleLine) {
+	who := rule.String()
+	line := netown.WithoutComments(rule.Text, rule.Saved)
+	if !rule.Saved && len(c.Forwarded) != 0 && earlierNAT(line) {
 		// A chain may delegate through maps or jumps. An earlier address
 		// translation cannot be undone by a later identity binding.
 		for _, g := range c.groups() {
 			if g.lan {
 				for _, ap := range g.targets {
-					u.blocked[endpoint{g.protocol, ap}] = netown.Conflict(ErrTargetConflict, who+" has earlier or equal NAT priority")
+					u.blocked[endpoint{g.protocol, ap}] = conflict(ErrTargetConflict, who+" has earlier or equal NAT priority")
 				}
 			}
 		}
@@ -78,13 +84,13 @@ func (u *inventory) firewall(c Config, line, who string, legacy bool) {
 			for _, ap := range group.targets {
 				key := endpoint{group.protocol, ap}
 				if key.dnatConflict(line) {
-					u.blocked[key] = netown.Conflict(ErrTargetConflict, fmt.Sprintf("%s DNAT conflicts with %s %s", who, key.protocol, ap))
+					u.blocked[key] = conflict(ErrTargetConflict, fmt.Sprintf("%s DNAT conflicts with %s %s", who, key.protocol, ap))
 				}
 			}
 		}
 	}
 	u.selectLAN(c.lanOnly())
-	u.UseFirewall(line, who, legacy)
+	u.UseFirewall(rule)
 }
 
 func (u *inventory) choose(c Config, last Resources) (Resources, error) {
@@ -135,7 +141,7 @@ func (u *inventory) rule(row netown.RoutingRecord, fam string, prio, tb uint32, 
 		return nil
 	}
 	if prio == 0 {
-		return netown.Conflict(ErrPriorityInUse, who)
+		return conflict(ErrPriorityInUse, who)
 	}
 	u.Before = min(u.Before, prio)
 	return nil
@@ -143,7 +149,7 @@ func (u *inventory) rule(row netown.RoutingRecord, fam string, prio, tb uint32, 
 
 func (u *inventory) localError(i int) error {
 	if !u.local[i] {
-		return netown.Conflict(ErrPriorityInUse, netown.FamilyArg(i == 1)+" missing unrestricted local rule at priority 0")
+		return conflict(ErrPriorityInUse, netown.FamilyArg(i == 1)+" missing unrestricted local rule at priority 0")
 	}
 	return nil
 }
@@ -152,7 +158,7 @@ func (u *inventory) familyError(i int) error {
 		return err
 	}
 	if !u.unicast[i] {
-		return netown.Conflict(ErrNoRoute, netown.FamilyArg(i == 1)+" no unicast routes")
+		return conflict(ErrNoRoute, netown.FamilyArg(i == 1)+" no unicast routes")
 	}
 	return nil
 }

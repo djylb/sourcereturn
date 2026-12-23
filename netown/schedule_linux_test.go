@@ -60,3 +60,57 @@ func TestScheduleBacksOff(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestScheduleDefaults(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var s Schedule
+	s.Notice(now)
+	if d := s.Due().Sub(now); d != DefaultMerge {
+		t.Fatal(d)
+	}
+	s.Notice(now.Add(time.Hour))
+	if d := s.Due().Sub(now); d != DefaultMaxMerge {
+		t.Fatal(d)
+	}
+	for range 80 {
+		s.Result(now, false, unix.EINTR)
+	}
+	if d := s.Due().Sub(now); d != DefaultMaxMerge {
+		t.Fatal(d)
+	}
+	free := Schedule{Merge: -1, MaxMerge: -1, Window: -1}
+	free.Notice(now)
+	if !free.Due().Equal(now) {
+		t.Fatal(free.Due())
+	}
+	for range 80 {
+		free.Result(now, false, unix.EINTR)
+	}
+	if !free.Due().After(now.Add(365 * 24 * time.Hour)) {
+		t.Fatal("limited", free.Due())
+	}
+}
+
+func TestBudgetDefaults(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var b Budget
+	free := Budget{Limit: -1}
+	keep := Budget{Limit: 1, Window: -1}
+	for i := range DefaultLimit {
+		if err := b.Allow(now, "test"); err != nil {
+			t.Fatal(i, err)
+		}
+		b.Spend(now)
+		free.Spend(now)
+	}
+	keep.Spend(now)
+	if !errors.Is(b.Allow(now, "test"), ErrReloadLimit) || b.Allow(now.Add(DefaultWindow), "test") != nil {
+		t.Fatal(b)
+	}
+	if err := free.Allow(now, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := keep.Allow(now.Add(1000*time.Hour), "test"); !errors.Is(err, ErrReloadLimit) {
+		t.Fatal(err)
+	}
+}

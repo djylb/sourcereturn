@@ -12,24 +12,32 @@ import (
 )
 
 const (
-	repairWindow  = time.Minute
-	repairLimit   = 5
-	mergeInterval = time.Second
-	maxMerge      = 5 * time.Second
+	repairWindow  = netown.DefaultWindow
+	repairLimit   = netown.DefaultLimit
+	mergeInterval = netown.DefaultMerge
+	maxMerge      = netown.DefaultMaxMerge
 )
 
 // Subscribe before Open returns. Recheck after any gap in coverage.
 func (s *Dialer) notifications() chan struct{} {
 	ch := make(chan struct{}, 1)
+	kinds := map[string]netown.EventKind{"routing events": netown.RoutingEvents, "firewall events": netown.FirewallEvents}
 	if s.cfg.Firewall != "" {
-		return ch
+		delete(kinds, "firewall events")
 	}
-	c := netown.OpenEvents()
-	err := s.scope.Go("firewall events", func(ctx context.Context) error {
-		return netown.ListenEvents(ctx, c, ch, mergeInterval, netown.OpenEvents)
-	})
-	if err != nil && c != nil {
-		_ = c.Close()
+	for name, kind := range kinds {
+		open := func() (netown.EventSocket, error) { return netown.OpenEvents(kind) }
+		c, err := open()
+		if err != nil {
+			// The periodic readback goes on without notifications.
+			slog.Warn("sourcereturn change notifications unavailable", "error", err)
+		}
+		err = s.scope.Go(name, func(ctx context.Context) error {
+			return netown.ListenEvents(ctx, c, ch, mergeInterval, open)
+		})
+		if err != nil && c != nil {
+			_ = c.Close()
+		}
 	}
 	return ch
 }
@@ -48,6 +56,7 @@ func (s *Dialer) watch(ctx context.Context, notices <-chan struct{}) error {
 	timer := time.NewTimer(mergeInterval)
 	defer timer.Stop()
 	schedule := newSchedule()
+	var checked time.Time
 	for {
 		var edge <-chan time.Time
 		if !schedule.Due().IsZero() {
@@ -58,9 +67,12 @@ func (s *Dialer) watch(ctx context.Context, notices <-chan struct{}) error {
 		case <-ctx.Done():
 			return nil
 		case <-notices:
-			if edge != nil && time.Now().Before(schedule.Due()) {
+			now := time.Now()
+			// Changing routes of others can cause notices without end.
+			busy := edge == nil && now.Sub(checked) < mergeInterval
+			if busy || edge != nil && now.Before(schedule.Due()) {
 				if !schedule.Retrying() {
-					schedule.Notice(time.Now())
+					schedule.Notice(now)
 				}
 				continue
 			}
@@ -71,6 +83,7 @@ func (s *Dialer) watch(ctx context.Context, notices <-chan struct{}) error {
 		case <-edge:
 		}
 		restored, err := s.observe(ctx, edge != nil)
+		checked = time.Now()
 		if ctx.Err() != nil {
 			return nil
 		}

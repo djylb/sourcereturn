@@ -68,6 +68,12 @@ func (p *ipSourceObjects) ownerProtocol() uint8 {
 	return ownerBase + uint8(owner%ownerBase)
 }
 
+// metric is the part of the token that a route can hold.
+func (p *ipSourceObjects) metric() uint32 {
+	metric, _ := strconv.ParseUint(p.token[:8], 16, 32)
+	return uint32(metric) | 1
+}
+
 func nftFamily(t netip.AddrPort) string {
 	if t.Addr().Is6() {
 		return "ip6"
@@ -144,6 +150,21 @@ func (p *ipSourceObjects) owns(i int, snapshot string) bool {
 	}
 	return p.ownsRows(i, snapshot, false)
 }
+
+// remains recognizes a part of the LAN rules, a part of the private chains
+// and a table that somebody flushed.
+func (p *ipSourceObjects) remains(i int, recorded, current string) bool {
+	switch {
+	case i >= returnLAN:
+		return p.ownsRows(i, current, true)
+	case i != returnNFT:
+		return false
+	case p.cfg.Firewall != "":
+		return current == partialChains
+	}
+	return netown.FlushedTable(recorded, current)
+}
+
 func (p *ipSourceObjects) ownsRows(i int, snapshot string, subset bool) bool {
 	names := p.interfaces(i)
 	for line := range strings.Lines(snapshot) {
@@ -179,14 +200,25 @@ func (p *ipSourceObjects) ownsRow(i int, snapshot, name string) bool {
 			scopeOK = r.Field("scope") == "" && r.Field("pref") == "medium"
 			dstOK = r.Named("dst", "default", "::/0")
 		}
-		metric, _ := strconv.ParseUint(p.token[:8], 16, 32)
 		got, e := r.Number("metric")
-		return e == nil && got == uint32(metric)|1 && len(r) == 6 &&
+		return e == nil && got == p.metric() && len(r) == 6 &&
 			r.Named("type", localName, "2") && r.Field("dev") == "lo" &&
 			dstOK && r.Named("protocol", "static", "4") &&
 			scopeOK
 	}
 	return p.ownsRule(i, r, name)
+}
+
+// carries reports whether a row in an own table or with the own priority
+// was written by this owner, altered or not. Another program can use the
+// same numbers. Its rows are foreign and do not hinder the own cleanup.
+func (p *ipSourceObjects) carries(i int, row netown.RoutingRecord) bool {
+	if i == returnRoute {
+		metric, err := row.Number("metric")
+		return err == nil && metric == p.metric()
+	}
+	mark, err := row.Number("fwmark")
+	return err == nil && (mark == p.cfg.MarkBit || mark == p.cfg.lanMark()) && row.Field("protocol") == strconv.Itoa(int(p.ownerProtocol()))
 }
 
 func (p *ipSourceObjects) ownsRule(i int, r netown.RoutingRecord, name string) bool {
@@ -292,7 +324,7 @@ func (p *ipSourceObjects) readNFT(raw string, now *sourceInspection) {
 		default:
 			reserveNamed(now.used, line.Table)
 		}
-		now.used.firewall(p.cfg, line.Text, line.String(), false)
+		now.used.firewall(p.cfg, line)
 	})
 	if p.cfg.Table != 0 && now.conflict == nil {
 		now.conflict = errors.Join(now.used.MarkError(p.cfg.MarkBit), now.used.MarkError(p.cfg.LANMark), now.used.targetConflict(p.cfg))

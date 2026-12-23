@@ -11,6 +11,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const half = "half"
+
 // ledgerFixture is a host with named objects and a durable copy of the record.
 type ledgerFixture struct {
 	host, partial, owned, saved map[string]string
@@ -29,7 +31,7 @@ func (f *ledgerFixture) Add(_ context.Context, key, partial string, wrote *bool)
 	*wrote = true
 	if err := f.failAfterWrite; err != nil {
 		f.failAfterWrite = nil
-		f.partial[key] = "half"
+		f.partial[key] = half
 		return err
 	}
 	if partial != f.partial[key] {
@@ -45,14 +47,16 @@ func (f *ledgerFixture) Remove(_ context.Context, key, _ string) error {
 	delete(f.partial, key)
 	return nil
 }
-func (*ledgerFixture) Owns(key, snapshot string) bool           { return snapshot == "own "+key }
-func (*ledgerFixture) Residue(_, recorded, current string) bool { return current == "empty "+recorded }
-func (f *ledgerFixture) Owned(key string) string                { return f.owned[key] }
-func (f *ledgerFixture) SetOwned(key, snapshot string)          { f.owned[key] = snapshot }
-func (f *ledgerFixture) Pending() (string, bool)                { return f.pending, f.pending != "" }
-func (f *ledgerFixture) SetPending(key string)                  { f.pending = key }
-func (f *ledgerFixture) ClearPending()                          { f.pending = "" }
-func (f *ledgerFixture) Save() error                            { f.saved = maps.Clone(f.owned); return nil }
+func (*ledgerFixture) Owns(key, snapshot string) bool { return snapshot == "own "+key }
+func (*ledgerFixture) Remains(_, recorded, current string) bool {
+	return current == half || current == "empty "+recorded
+}
+func (f *ledgerFixture) Owned(key string) string       { return f.owned[key] }
+func (f *ledgerFixture) SetOwned(key, snapshot string) { f.owned[key] = snapshot }
+func (f *ledgerFixture) Pending() (string, bool)       { return f.pending, f.pending != "" }
+func (f *ledgerFixture) SetPending(key string)         { f.pending = key }
+func (f *ledgerFixture) ClearPending()                 { f.pending = "" }
+func (f *ledgerFixture) Save() error                   { f.saved = maps.Clone(f.owned); return nil }
 
 func newLedgerFixture() (*ledgerFixture, Ledger[string]) {
 	f := &ledgerFixture{host: map[string]string{}, partial: map[string]string{}, owned: map[string]string{}}
@@ -95,5 +99,22 @@ func TestLedgerRemovesResidueButNotForeign(t *testing.T) {
 	delete(f.host, "b")
 	if err := l.Undo(t.Context()); err != nil || f.saved["b"] != "" {
 		t.Fatal(err, f.saved)
+	}
+}
+
+// What only looks like a part of the own object is never removed.
+func TestLedgerKeepsForeignRemains(t *testing.T) {
+	f, l := newLedgerFixture()
+	f.failAfterWrite = unix.EEXIST
+	if _, err := l.Install(t.Context()); !errors.Is(err, ErrMissing) {
+		t.Fatal(err)
+	}
+	f.partial["a"] = "half of another"
+	if err := l.Undo(t.Context()); !errors.Is(err, ErrOwnerConflict) || f.partial["a"] == "" || f.pending != "a" {
+		t.Fatal(err, f.partial, f.pending)
+	}
+	f.partial["a"] = half
+	if err := l.Undo(t.Context()); err != nil || len(f.partial) != 0 || f.pending != "" {
+		t.Fatal(err, f.partial, f.pending)
 	}
 }

@@ -136,11 +136,12 @@ func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &linuxSourceHost{release: release, files: files, dir: c.StateDir, interfaces: c.InterfaceAddrs, repairs: repairBudget()}
+	h := &linuxSourceHost{files: files, dir: c.StateDir, interfaces: c.InterfaceAddrs, repairs: repairBudget()}
+	h.release = release
 	keep := false
 	defer func() {
 		if !keep {
-			release()
+			h.release()
 		}
 	}()
 	ns, err := h.recover(ctx)
@@ -148,14 +149,13 @@ func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 		return nil, &CheckError{Reason: ErrCleanupRequired, Object: "journal", Err: err}
 	}
 	c.Firewall = c.chooseFirewall(ctx)
-	report := evaluate(ctx, c, h.state, nil)
-	if err = report.result(); err != nil {
+	token := netown.NewToken()
+	c, withdraw, err := allocate(ctx, c, h.state, token)
+	if err != nil {
 		return nil, err
 	}
-	c.LANMark = report.Resources.LANMark
-	c.Table, c.Priority, c.MarkBit = report.Resources.Table, report.Resources.Priority, report.Resources.MarkBit
-	c.Reserved = Reservations{}
-	h.setState(sourceJournal{Config: c, Token: netown.NewToken(), Namespace: ns, Guard: h.state.Guard})
+	h.release = func() { withdraw(); release() }
+	h.setState(sourceJournal{Config: c, Token: token, Namespace: ns, Guard: h.state.Guard})
 	_, err = h.install(ctx)
 	if netown.Temporary(err) {
 		err = netown.Bounded(ctx, func(ctx context.Context) error { _, e := h.install(ctx); return e })
@@ -179,6 +179,28 @@ func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 
 	keep = true
 	return h, nil
+}
+
+// allocate chooses the numbers and keeps other programs from choosing them
+// until withdraw. The announcement also covers the time in which a
+// firewall or network restart has removed the installed objects.
+func allocate(ctx context.Context, c Config, last sourceJournal, token string) (Config, func(), error) {
+	unlock, err := netown.LockAllocation(ctx)
+	if err != nil {
+		return c, nil, err
+	}
+	defer unlock()
+	report := evaluate(ctx, c, last, nil)
+	if err = report.result(); err != nil {
+		return c, nil, err
+	}
+	r := report.Resources
+	c.LANMark, c.Table, c.Priority, c.MarkBit = r.LANMark, r.Table, r.Priority, r.MarkBit
+	c.Reserved = Reservations{}
+	const ownerDigits = 16
+	withdraw, err := netown.Announce(ctx, "sourcereturn-"+token[:ownerDigits], netown.Numbers{
+		Mark: r.MarkBit | r.LANMark, Tables: netown.Range{First: r.Table, Count: 1}, Priorities: netown.Range{First: r.Priority, Count: 1}})
+	return c, withdraw, err
 }
 
 // recoverState is the platform implementation of Recover.
@@ -325,7 +347,7 @@ func (h *linuxSourceHost) close(ctx context.Context) error {
 // of a loaded family fails preflight.
 func (u *inventory) legacy(ctx context.Context, c Config) error {
 	return netown.VisitLegacyRules(ctx, func(line netown.RuleLine) {
-		u.firewall(c, line.Text, line.String(), true)
+		u.firewall(c, line)
 	})
 }
 
@@ -347,7 +369,7 @@ func checkRPF() error {
 		rpf = max(rpf, n)
 	}
 	if rpf == 1 {
-		return netown.Conflict(ErrStrictRPF, "max(all,lo).rp_filter = 1")
+		return conflict(ErrStrictRPF, "max(all,lo).rp_filter = 1")
 	}
 	return nil
 }
