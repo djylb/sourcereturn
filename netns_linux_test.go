@@ -18,11 +18,14 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 const (
 	updatesSuite = "updates"
 	reviewSuite  = "review"
+	forgetSuite  = "forget"
 	reloadSuite  = "reload"
 	guardSuite   = "guard"
 	nftTool      = "nft"
@@ -42,7 +45,7 @@ func TestNetworkNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getenv("SOURCERETURN_PARENT_NS") == "" {
-		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, updatesSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft"} {
+		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, updatesSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft", forgetSuite} {
 			t.Run(suite, func(t *testing.T) { runIsolated(t, ns, suite) })
 		}
 		return
@@ -74,6 +77,8 @@ func TestNetworkNamespace(t *testing.T) {
 		testXT(t, ns, suite)
 	case suite == mappedSuite:
 		testTranslation(t)
+	case suite == forgetSuite:
+		testForget(t)
 	case suite == reloadSuite:
 		testReload(t)
 	case suite == updatesSuite:
@@ -275,7 +280,7 @@ func testConflictRevokes(ctx context.Context, t *testing.T, cfg Config, run func
 		t.Fatal(err)
 	}
 	assertRevoked := observeBackend(t, listener, end, target, run)
-	run("ip", "-4", "rule", "add", priorityField, "200", "lookup", "main")
+	run("ip", "-4", "rule", "add", netown.PriorityField, "200", "lookup", "main")
 	if _, err = c.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
 		t.Fatal("live socket survived conflict", err)
 	}
@@ -287,10 +292,10 @@ func testConflictRevokes(ctx context.Context, t *testing.T, cfg Config, run func
 		t.Fatal("missing pending cleanup", status, e)
 	}
 	assertRevoked()
-	if out := run("ip", "-4", "rule", "show", priorityField, "200"); !strings.Contains(out, "main") {
+	if out := run("ip", "-4", "rule", "show", netown.PriorityField, "200"); !strings.Contains(out, "main") {
 		t.Fatal("foreign rule removed", out)
 	}
-	run("ip", "-4", "rule", "del", priorityField, "200", "lookup", "main")
+	run("ip", "-4", "rule", "del", netown.PriorityField, "200", "lookup", "main")
 	// Model expiry of just this test connection, without waiting for TCP timers.
 	run("conntrack", "-D", "-f", "ipv6", "-p", "tcp", "--orig-dst", address.String(), "--dport", strconv.Itoa(int(target.Port())), "--mark", "4/4")
 	checkClose(t, d, nil)
@@ -496,7 +501,7 @@ func testSelection(ctx context.Context, t *testing.T, run func(string, ...string
 	run("nft", "add", "rule", "inet", "sourcereturn_4", "other", "meta", "mark", "set", "meta", "mark", "|", "4")
 	before := run("nft", "-a", "list", "ruleset")
 	p, err := Preview(ctx, c, netip.MustParseAddr(clientIPv4), netip.MustParseAddr(clientIPv6))
-	if err != nil || p.Resources.Table < 5 || p.Resources.Priority != 3 || p.Resources.MarkBit != 8 {
+	if err != nil || p.Resources.Table < 5 || p.Resources.Priority != 3 || p.Resources.MarkBit != 1<<29 {
 		t.Fatal(p, err)
 	}
 	if _, err = os.Stat(c.StateDir); !errors.Is(err, os.ErrNotExist) || run("nft", "-a", "list", "ruleset") != before {
@@ -632,7 +637,7 @@ func testChangedRoutes(ctx context.Context, t *testing.T, c Config, run func(str
 	}
 	defer checkClose(t, d, nil)
 	for i, src := range []string{clientIPv4, clientIPv6} {
-		family := familyArg(i == 1)
+		family := netown.FamilyArg(i == 1)
 		denied := func() {
 			t.Helper()
 			if _, e := d.DialContext(ctx, netip.MustParseAddr(src), c.DedicatedTCP[i]); !errors.Is(e, ErrNoRoute) {

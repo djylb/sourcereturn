@@ -8,12 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/djylb/sourcereturn/netown"
+
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/djylb/cfgfile/statefile"
+	"golang.org/x/sys/unix"
 )
 
 func TestJournalIdentity(t *testing.T) {
@@ -75,24 +78,24 @@ func TestJournalIdentity(t *testing.T) {
 
 func TestTrackedEndpointClassification(t *testing.T) {
 	cfg := systemConfig(t.TempDir())
-	flow := trackedFlow{tcp: true, target: cfg.DedicatedTCP[0]}
-	if !flow.owned(cfg) {
+	flow := netown.Flow{Protocol: unix.IPPROTO_TCP, Target: cfg.DedicatedTCP[0]}
+	if !ownedFlow(flow, cfg) {
 		t.Fatal("ignored dedicated endpoint")
 	}
-	flow.otherZone = true
-	if flow.owned(cfg) {
+	flow.Zone = 1
+	if ownedFlow(flow, cfg) {
 		t.Fatal("adopted different zone")
 	}
-	flow.otherZone = false
-	flow.tcp = false
-	if flow.owned(cfg) {
+	flow.Zone = 0
+	flow.Protocol = unix.IPPROTO_UDP
+	if ownedFlow(flow, cfg) {
 		t.Fatal("adopted UDP")
 	}
 }
 
 func TestRoutingInspectionRejectsUnknownIdentities(t *testing.T) {
 	p := ipSourceObjects{cfg: systemConfig(t.TempDir())}
-	for _, rec := range []ipRecord{nil, {priorityField: json.RawMessage(`"?"`)}, {priorityField: json.RawMessage("100"), "table": json.RawMessage(`"unknown"`)}} {
+	for _, rec := range []netown.RoutingRecord{nil, {netown.PriorityField: json.RawMessage(`"?"`)}, {netown.PriorityField: json.RawMessage("100"), "table": json.RawMessage(`"unknown"`)}} {
 		var now sourceInspection
 		if err := p.record(&now, "-4", returnRule, rec); !errors.Is(err, ErrInvalid) {
 			t.Fatal(rec, err)

@@ -25,7 +25,7 @@ func TestReviewFirewallCommentsDoNotClaimResources(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			u := newInventory(Reservations{})
 			u.firewall(cfg, tt.line, "test rule", tt.legacy)
-			if err := u.markError(1); err != nil {
+			if err := u.MarkError(1); err != nil {
 				t.Errorf("comment claimed a mark bit: %v", err)
 			}
 			if err := u.targetConflict(cfg); err != nil {
@@ -48,10 +48,10 @@ func TestReviewFirewallCommentKeepsRealRule(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			u := newInventory(Reservations{})
 			u.firewall(cfg, tt.line, "test rule", tt.legacy)
-			if err := u.markError(4); !errors.Is(err, ErrMarkInUse) {
+			if err := u.MarkError(4); !errors.Is(err, ErrMarkInUse) {
 				t.Errorf("active mark operation was discarded: %v", err)
 			}
-			if err := u.markError(1); err != nil {
+			if err := u.MarkError(1); err != nil {
 				t.Errorf("comment claimed an unrelated mark bit: %v", err)
 			}
 		})

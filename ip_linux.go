@@ -10,16 +10,19 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 // Snapshot each private identity in both families, including unexpected
 // extra rules/routes. Such a snapshot cannot match the recorded owner.
 func (p *ipSourceObjects) inspect(ctx context.Context) (sourceInspection, error) {
 	now := sourceInspection{used: newInventory(p.cfg.Reserved)}
-	now.used.lanOnly = p.cfg.lanOnly()
-	for _, fam := range []string{"-4", "-6"} {
-		for _, i := range []int{returnRoute, returnRule} {
-			rows, err := ipRecords(ctx, fam, i)
+	now.used.selectLAN(p.cfg.lanOnly())
+	for _, v6 := range []bool{false, true} {
+		fam := netown.FamilyArg(v6)
+		for i, list := range []netown.Listing{returnRoute: netown.Routes, returnRule: netown.Rules} {
+			rows, err := netown.Records(ctx, v6, list)
 			if err != nil {
 				return now, err
 			}
@@ -52,31 +55,19 @@ func (p *ipSourceObjects) inspect(ctx context.Context) (sourceInspection, error)
 	return now, nil
 }
 
-func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row ipRecord) error {
+func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row netown.RoutingRecord) error {
 	if len(row) == 0 {
 		return fmt.Errorf("%w: empty routing record", ErrInvalid)
 	}
 	// A route without a table belongs to main. Rules such as goto may omit
 	// table, but every rule in the detailed listing has a priority.
-	var tb, prio uint32
-	var err error
-	if row["table"] != nil {
-		switch row.field("table") {
-		case localName:
-			tb = 255
-		case "main":
-			tb = 254
-		case "default":
-			tb = 253
-		default:
-			tb, err = row.number("table")
-			if err != nil {
-				return fmt.Errorf("%w: unreadable routing table", ErrInvalid)
-			}
-		}
+	tb, err := row.Table()
+	if err != nil {
+		return fmt.Errorf("%w: unreadable routing table", ErrInvalid)
 	}
+	var prio uint32
 	if i == returnRule {
-		prio, err = row.number(priorityField)
+		prio, err = row.Number(netown.PriorityField)
 		if err != nil {
 			return fmt.Errorf("%w: unreadable routing priority", ErrInvalid)
 		}
@@ -91,7 +82,7 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 			return e
 		}
 		index := i + family*returnRoute6
-		if i == returnRule && slices.Contains(p.interfaces(returnLAN+family), row.field("iif")) {
+		if i == returnRule && slices.Contains(p.interfaces(returnLAN+family), row.Field("iif")) {
 			index = returnLAN + family
 		}
 		now.objects[index] += fam + string(b) + "\n"
@@ -103,9 +94,9 @@ func (p *ipSourceObjects) record(now *sourceInspection, fam string, i int, row i
 		}
 	} else {
 		if tb != 0 {
-			now.used.tables[tb] = fmt.Sprintf("%s route in table %d", fam, tb)
+			now.used.Tables[tb] = fmt.Sprintf("%s route in table %d", fam, tb)
 		}
-		if row.field("type") == "" || row.named("type", "unicast", "1") {
+		if row.Field("type") == "" || row.Named("type", "unicast", "1") {
 			now.used.unicast[family] = true
 		}
 	}
@@ -122,9 +113,7 @@ func (p *ipSourceObjects) inspectNFT(ctx context.Context, now *sourceInspection)
 		}
 		return err
 	}
-	// -s omits dynamic counters and -a includes kernel handles so a
-	// delete/recreate with identical rule text is still distinguishable.
-	raw, err := returnCommand(ctx, "", "nft", "-a", "-s", "-t", "-n", "list", "ruleset")
+	raw, err := netown.ListRules(ctx)
 	if err != nil {
 		return err
 	}
@@ -132,7 +121,12 @@ func (p *ipSourceObjects) inspectNFT(ctx context.Context, now *sourceInspection)
 	return nil
 }
 
-func (p *ipSourceObjects) add(ctx context.Context, i int) error {
+// A multi-interface or dual-stack install can commit only a prefix.
+// Track acknowledgements on this writer alone.
+func (p *ipSourceObjects) add(ctx context.Context, i int, partial string, wrote *bool) error {
+	writer := *p
+	writer.wrote = wrote
+	p = &writer
 	if i == returnNFT {
 		if p.cfg.Firewall != "" {
 			return p.xtAction(ctx, xtAdd, nil)
@@ -141,7 +135,7 @@ func (p *ipSourceObjects) add(ctx context.Context, i int) error {
 		batch.WriteString(p.nftScript())
 		return p.applyTable(ctx, &batch)
 	}
-	return p.changeRouting(ctx, i, true, "")
+	return p.changeRouting(ctx, i, true, partial)
 }
 
 func (p *ipSourceObjects) remove(ctx context.Context, i int, snapshot string) error {
@@ -150,11 +144,11 @@ func (p *ipSourceObjects) remove(ctx context.Context, i int, snapshot string) er
 			return p.xtAction(ctx, xtDelete, nil)
 		}
 		head, _, _ := strings.Cut(snapshot, "\n")
-		v, err := nftHandle(head)
+		v, err := netown.NFTHandle(head)
 		if err != nil {
 			return err
 		}
-		_, err = returnCommand(ctx, "", "nft", "delete", "table", "inet", "handle", strconv.FormatUint(v, 10))
+		_, err = netown.Command(ctx, "", "nft", "delete", "table", "inet", "handle", strconv.FormatUint(v, 10))
 		return err
 	}
 	return p.changeRouting(ctx, i, false, snapshot)

@@ -3,42 +3,18 @@
 package sourcereturn
 
 import (
-	"bytes"
 	"context"
-	"encoding/gob"
-	"encoding/hex"
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
-	"strings"
+
+	"github.com/djylb/sourcereturn/netown"
 
 	"github.com/djylb/cfgfile/statefile"
 )
 
-const journalMode = 0o600
-
-// journalFiles supplies atomic, durable replacement in a trusted state directory.
-type journalFiles interface {
-	ReadFile(name string) ([]byte, error)
-	WriteFile(name string, data []byte, mode fs.FileMode) error
-	SyncDir(name string) error
-}
-
 func (h *linuxSourceHost) recover(ctx context.Context) (string, error) {
-	h.save = func(j sourceJournal) error {
-		var b bytes.Buffer
-		if encodeErr := gob.NewEncoder(&b).Encode(j); encodeErr != nil {
-			return encodeErr
-		}
-		if writeErr := h.files.WriteFile(returnJournal, b.Bytes(), journalMode); writeErr != nil {
-			return writeErr
-		}
-		return h.files.SyncDir(".")
-	}
+	h.save = h.journal().Save
 	ns, err := h.readJournal()
 	if err != nil {
 		return "", err
@@ -58,41 +34,26 @@ func (h *linuxSourceHost) recover(ctx context.Context) (string, error) {
 }
 
 func (h *linuxSourceHost) readJournal() (string, error) {
-	ns, err := os.Readlink("/proc/self/ns/net")
+	ns, err := netown.Origin()
 	if err != nil {
 		return "", err
 	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		return "", err
+	j, found, err := h.journal().Load()
+	if err != nil || !found {
+		return ns, err
 	}
-	ns = strings.TrimSpace(string(boot)) + "/" + ns
-	b, err := h.files.ReadFile(returnJournal)
-	if errors.Is(err, fs.ErrNotExist) {
-		return ns, nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if err = h.loadJournal(b); err != nil {
+	if err = h.loadJournal(j); err != nil {
 		return "", err
 	}
 	if h.state.Token == "" && h.state.Guard.Token == "" {
 		return ns, nil
 	}
-	oldBoot, oldNet, valid := strings.Cut(h.state.Namespace, "/")
-	digits, prefix := strings.CutPrefix(oldNet, "net:[")
-	digits, suffix := strings.CutSuffix(digits, "]")
-	_, numberErr := strconv.ParseUint(digits, 10, 64)
-	if !valid || !prefix || !suffix || numberErr != nil || !validBootID(oldBoot) {
-		return "", fmt.Errorf("%w: invalid journal namespace", ErrInvalid)
+	sameBoot, err := netown.SameBoot(h.state.Namespace, ns)
+	if err != nil {
+		return "", err
 	}
-	if oldBoot != strings.TrimSpace(string(boot)) {
+	if !sameBoot {
 		h.state = h.state.afterReboot(ns)
-		return ns, nil
-	}
-	if h.state.Namespace != ns {
-		return "", fmt.Errorf("%w: journal belongs to another network namespace", ErrConflict)
 	}
 	return ns, nil
 }
@@ -113,11 +74,11 @@ func (j *sourceJournal) afterReboot(ns string) sourceJournal {
 	return next
 }
 
-func (h *linuxSourceHost) loadJournal(b []byte) error {
-	var j sourceJournal
-	if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&j); err != nil {
-		return fmt.Errorf("%w: journal: %w", ErrInvalid, err)
-	}
+func (h *linuxSourceHost) journal() netown.Journal[sourceJournal] {
+	return netown.Journal[sourceJournal]{Files: h.files, Name: returnJournal}
+}
+
+func (h *linuxSourceHost) loadJournal(j sourceJournal) error {
 	if !j.validGuard(h.dir) {
 		return fmt.Errorf("%w: invalid UDP guard journal", ErrInvalid)
 	}
@@ -128,7 +89,7 @@ func (h *linuxSourceHost) loadJournal(b []byte) error {
 		h.state = j
 		return nil
 	}
-	if !j.Config.resources().valid() || j.Config.StateDir != h.dir || j.Config.validateResources() != nil || !validToken(j.Token) || j.Pending < 0 || j.Pending > len(sourceObjects{}) {
+	if !j.Config.resources().valid() || j.Config.StateDir != h.dir || j.Config.validateResources() != nil || !netown.ValidToken(j.Token) || j.Pending < 0 || j.Pending > len(sourceObjects{}) {
 		return fmt.Errorf("%w: invalid owner journal", ErrInvalid)
 	}
 	p := j.plan(nil)
@@ -151,28 +112,15 @@ func (h *linuxSourceHost) loadJournal(b []byte) error {
 	return nil
 }
 
-func validBootID(s string) bool {
-	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
-		return false
-	}
-	b, err := hex.DecodeString(strings.ReplaceAll(s, "-", ""))
-	return err == nil && len(b) == 16
-}
-
 func (r Resources) valid() bool {
-	return r.LANMark&(r.LANMark-1) == 0 && r.LANMark&r.MarkBit == 0 && r.Table != 0 && !reservedTable(r.Table) && r.Priority > 0 && r.Priority < mainPriority && r.MarkBit != 0 && r.MarkBit&(r.MarkBit-1) == 0
-}
-
-func validToken(s string) bool {
-	_, err := hex.DecodeString(s)
-	return len(s) == 32 && err == nil
+	return r.LANMark&(r.LANMark-1) == 0 && r.LANMark&r.MarkBit == 0 && r.Table != 0 && !netown.ReservedTable(r.Table) && r.Priority > 0 && r.Priority < netown.MainPriority && r.MarkBit != 0 && r.MarkBit&(r.MarkBit-1) == 0
 }
 
 func (g udpGuard) valid() bool {
 	if g.Token == "" {
 		return g.Snapshot == "" && len(g.Ports) == 0
 	}
-	if !validToken(g.Token) || len(g.Ports) == 0 || !slices.Equal(g.Ports, udpPorts(g.Ports, nil)) {
+	if !netown.ValidToken(g.Token) || len(g.Ports) == 0 || !slices.Equal(g.Ports, udpPorts(g.Ports, nil)) {
 		return false
 	}
 	for _, port := range g.Ports {
@@ -231,7 +179,7 @@ func inspectJournal(dir string) (sourceJournal, error) {
 	dir = filepath.Clean(dir)
 	h := linuxSourceHost{files: statefile.OSFS{Root: dir, ReadOnly: true}, dir: dir}
 	if _, err := h.readJournal(); err != nil {
-		return sourceJournal{}, diagnostic("journal", err)
+		return sourceJournal{}, netown.Diagnostic("journal", err)
 	}
 	return h.state, nil
 }

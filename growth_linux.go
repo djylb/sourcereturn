@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 // Set names persist across updates, so their positions cannot depend on
@@ -93,7 +95,7 @@ func (h *linuxSourceHost) grow(ctx context.Context, t Targets) error {
 		return current.conflict
 	}
 	if current.partial || current.objects != j.objects() {
-		return errMissing
+		return netown.ErrMissing
 	}
 	j.Previous = &previousPlan{j.Config.DedicatedTCP, j.Config.Forwarded, j.Positions}
 	j.Config = next
@@ -149,7 +151,7 @@ func (h *linuxSourceHost) finishGrowth(ctx context.Context) error {
 		return errors.Join(err, now.conflict)
 	}
 	if !p.owns(returnNFT, now.objects[returnNFT]) {
-		return errMissing
+		return netown.ErrMissing
 	}
 	j.record(returnNFT, now.objects[returnNFT])
 	if j.Pending == returnNFT+1 {
@@ -194,10 +196,10 @@ func (h *linuxSourceHost) resumeGrowth(ctx context.Context) error {
 	current := now.objects[returnNFT]
 	if !p.owns(returnNFT, current) {
 		if current != "" && current != h.state.Owned[returnNFT] {
-			return conflict(ErrOwnerConflict, "changed firewall during expansion")
+			return netown.Conflict(ErrOwnerConflict, "changed firewall during expansion")
 		}
 		if err = p.replaceFirewall(ctx, current); err != nil {
-			return mutationError(err)
+			return netown.MutationError(err)
 		}
 	}
 	return h.finishGrowth(ctx)

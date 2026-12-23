@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/djylb/sourcereturn/netown"
+
 	"github.com/mdlayher/netlink"
 )
 
@@ -62,7 +64,7 @@ func (c Config) chooseFirewall(ctx context.Context) string {
 	v4, _ := os.ReadFile("/proc/net/ip_tables_names")
 	v6, _ := os.ReadFile("/proc/net/ip6_tables_names")
 	if _, err := exec.LookPath("nft"); err == nil {
-		tables, e := returnCommand(ctx, "", "nft", "list", "tables")
+		tables, e := netown.Command(ctx, "", "nft", "list", "tables")
 		if e == nil && (strings.TrimSpace(tables) != "" || len(v4)+len(v6) == 0) {
 			return ""
 		}
@@ -71,7 +73,7 @@ func (c Config) chooseFirewall(ctx context.Context) string {
 		return legacySuffix
 	}
 	if c.xtAvailable(defaultSuffix) {
-		version, _ := returnCommand(ctx, "", xtTool(defaultSuffix, !c.wants(returnRoute))+"-save", "--version")
+		version, _ := netown.Command(ctx, "", xtTool(defaultSuffix, !c.wants(returnRoute))+"-save", "--version")
 		if strings.Contains(version, "nf_tables") && c.xtAvailable(compatSuffix) {
 			return compatSuffix
 		}
@@ -202,13 +204,13 @@ func (c xtChain) inspect(raw string) (chainState, error) {
 			fallthrough
 		default:
 			if strings.Contains(line, "-j "+c.name) || strings.Contains(line, "-g "+c.name) {
-				return found, conflict(ErrOwnerConflict, c.name)
+				return found, netown.Conflict(ErrOwnerConflict, c.name)
 			}
 		}
 	}
 	found.empty = found.present && len(rules) == 0 && len(c.rules) > 0
 	if found.present && !found.empty && !slices.Equal(rules, c.rules) {
-		return found, conflict(ErrOwnerConflict, c.name+" contents")
+		return found, netown.Conflict(ErrOwnerConflict, c.name+" contents")
 	}
 	return found, nil
 }
@@ -248,7 +250,7 @@ func (p *ipSourceObjects) xtSnapshot() string { return p.cfg.Firewall + " " + p.
 
 func (p *ipSourceObjects) xtFamily(ctx context.Context, v6 bool, op string, u *inventory) (int, error) {
 	tool := xtTool(p.cfg.Firewall, v6)
-	raw, err := returnCommand(ctx, "", tool+"-save")
+	raw, err := netown.Command(ctx, "", tool+"-save")
 	if err != nil {
 		return 0, err
 	}
@@ -289,7 +291,7 @@ func (p *ipSourceObjects) xtFamily(ctx context.Context, v6 bool, op string, u *i
 	}
 	if script.Len() != 0 {
 		script.WriteString("COMMIT\n")
-		err = xtRestore(ctx, tool, script.String())
+		err = netown.RestoreTables(ctx, tool, script.String())
 		if err == nil {
 			p.acknowledge()
 		}

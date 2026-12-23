@@ -8,6 +8,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/djylb/sourcereturn/netown"
+
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -44,7 +46,7 @@ func (p *ipSourceObjects) elements(ctx context.Context, keys flowKeys) error {
 			groups[k.endpoint] = append(groups[k.endpoint], timedKey{k, ttl})
 		}
 	}
-	c, err := openNetlink(ctx, unix.NETLINK_NETFILTER)
+	c, err := netown.OpenNetlink(ctx, unix.NETLINK_NETFILTER)
 	if err != nil {
 		return err
 	}

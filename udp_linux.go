@@ -12,6 +12,8 @@ import (
 	"net/netip"
 	"slices"
 	"syscall"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 type udpFlow struct {
@@ -65,7 +67,7 @@ func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, a *attempt
 		return nil, &CheckError{Reason: ErrPortInUse, Object: visitor.String(), Err: errors.Join(ErrConflict, err)}
 	}
 	if err != nil {
-		return nil, diagnostic("transparent UDP bind", err)
+		return nil, netown.Diagnostic("transparent UDP bind", err)
 	}
 	socket, ok := pc.(*net.UDPConn)
 	if !ok {
@@ -280,7 +282,7 @@ func (h *linuxSourceHost) authorizeTargets(ctx context.Context, t, kept Targets)
 		}
 		for _, ap := range g.targets {
 			if device, _ := c.lan(g.protocol, ap); device != "" && device != g.device {
-				return conflict(ErrTargetConflict, fmt.Sprintf("%s %s reserved on %s until Close, reopen to move it", g.protocol, ap, device))
+				return netown.Conflict(ErrTargetConflict, fmt.Sprintf("%s %s reserved on %s until Close, reopen to move it", g.protocol, ap, device))
 			}
 			if !c.targets().allows(g.protocol, ap, g.device) {
 				grow = true
@@ -342,7 +344,7 @@ func (h *linuxSourceHost) replaceUDP(ctx context.Context, t Targets) error {
 	if now.conflict != nil {
 		return now.conflict
 	}
-	g := udpGuard{Token: newToken(), Ports: udpPorts(h.state.Guard.Ports, targets)}
+	g := udpGuard{Token: netown.NewToken(), Ports: udpPorts(h.state.Guard.Ports, targets)}
 	_, err = h.updateNFT(ctx, now, &udpChange{Guard: g, Targets: targets, Live: true})
 	return err
 }

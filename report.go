@@ -2,8 +2,9 @@ package sourcereturn
 
 import (
 	"context"
-	"fmt"
 	"net/netip"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 // Resources is a concrete allocation. MarkBit is a value, not a bit index.
@@ -11,13 +12,6 @@ type Resources struct {
 	// UDPGuardTable names the separate inet table for late replies.
 	UDPGuardTable                     string
 	Table, Priority, MarkBit, LANMark uint32
-}
-
-// Reservations excludes resources used by other applications, including
-// marks that are not visible in the current kernel tables.
-type Reservations struct {
-	Tables, Priorities []uint32
-	MarkMask           uint32
 }
 
 // Resources returns the routing allocation and any UDP guard, even after Close.
@@ -29,43 +23,35 @@ func (s *Dialer) Resources() Resources {
 	return r
 }
 
+// Reservations excludes resources used by other applications, including
+// marks that are not visible in the current kernel tables.
+type Reservations = netown.Reservations
+
 // ReasonError is a stable diagnostic code for errors.Is.
-type ReasonError string
+type ReasonError = netown.ReasonError
+
+// CheckError identifies the tool, rule, resource or endpoint behind a ReasonError.
+// Use errors.As for details. The original error remains available via Unwrap.
+type CheckError = netown.CheckError
 
 // Diagnostic codes identify the failed check independently of tool output.
 const (
 	ErrPortInUse        ReasonError = "visitor_port_in_use"
-	ErrToolMissing      ReasonError = "tool_missing"
-	ErrPermissionDenied ReasonError = "permission_denied"
 	ErrStrictRPF        ReasonError = "strict_rp_filter"
 	ErrNoRoute          ReasonError = "no_route"
 	ErrNotLocal         ReasonError = "target_not_local"
-	ErrMarkInUse        ReasonError = "mark_in_use"
-	ErrTableInUse       ReasonError = "table_in_use"
-	ErrPriorityInUse    ReasonError = "priority_in_use"
 	ErrTargetConflict   ReasonError = "target_conflict"
-	ErrReloadLimit      ReasonError = "firewall_reload_limit"
-	ErrOwnerConflict    ReasonError = "owner_conflict"
 	ErrCleanupRequired  ReasonError = "cleanup_required"
-	ErrTemporary        ReasonError = "temporarily_unavailable"
-	ErrCheckFailed      ReasonError = "check_failed"
+	ErrToolMissing                  = netown.ErrToolMissing
+	ErrPermissionDenied             = netown.ErrPermissionDenied
+	ErrMarkInUse                    = netown.ErrMarkInUse
+	ErrTableInUse                   = netown.ErrTableInUse
+	ErrPriorityInUse                = netown.ErrPriorityInUse
+	ErrReloadLimit                  = netown.ErrReloadLimit
+	ErrOwnerConflict                = netown.ErrOwnerConflict
+	ErrTemporary                    = netown.ErrTemporary
+	ErrCheckFailed                  = netown.ErrCheckFailed
 )
-
-func (r ReasonError) Error() string { return string(r) }
-
-// CheckError identifies the tool, rule, resource or endpoint behind a ReasonError.
-// Use errors.As for details. The original error remains available via Unwrap.
-type CheckError struct {
-	Reason ReasonError
-	Object string
-	Err    error
-}
-
-func (p *CheckError) Error() string { return fmt.Sprintf("%s (%s): %v", p.Reason, p.Object, p.Err) }
-func (p *CheckError) Unwrap() error { return p.Err }
-
-// Is matches the diagnostic code without hiding the underlying cause.
-func (p *CheckError) Is(target error) bool { return target == p.Reason }
 
 // CleanupStatus describes the last recorded owner. Pending includes live
 // owners and interrupted setup or removal. A retained UDP guard alone is not pending.

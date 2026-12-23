@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 func testLiveGuard(ctx context.Context, t *testing.T, c Config, run func(string, ...string) string) {
@@ -98,7 +100,7 @@ func testGuardReboot(ctx context.Context, t *testing.T, c Config, run func(strin
 	if err = gob.NewEncoder(&b).Encode(j); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(filepath.Join(c.StateDir, returnJournal), b.Bytes(), journalMode); err != nil {
+	if err = os.WriteFile(filepath.Join(c.StateDir, returnJournal), b.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Even an exact copy of an earlier boot's table conveys no ownership.
@@ -160,8 +162,8 @@ func testGuardForwarding(ctx context.Context, t *testing.T, pid string, run func
 	run("ip", "-6", "addr", "add", "2001:db8:1::1/64", "dev", "inside", "nodad")
 	sink := startPeer(ctx, t, run, "198.51.100.2/24", "2001:db8:1::2/64")
 	for i, gw := range routerAddresses() {
-		run("nsenter", "-t", pid, "-n", "--", "ip", familyArg(i == 1), "route", "add", "default", "via", gw)
-		run("nsenter", "-t", sink, "-n", "--", "ip", familyArg(i == 1), "route", "add", "default", "via", []string{"198.51.100.1", "2001:db8:1::1"}[i])
+		run("nsenter", "-t", pid, "-n", "--", "ip", netown.FamilyArg(i == 1), "route", "add", "default", "via", gw)
+		run("nsenter", "-t", sink, "-n", "--", "ip", netown.FamilyArg(i == 1), "route", "add", "default", "via", []string{"198.51.100.1", "2001:db8:1::1"}[i])
 	}
 	run("nft", "add", "table", "inet", "errors")
 	for i, chain := range []string{"before", "after"} {

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/djylb/lifecycle"
+	"github.com/djylb/sourcereturn/netown"
 )
 
 const (
@@ -32,17 +33,16 @@ const (
 	defaultSuffix  = "default"
 	tcpProtocol    = "tcp"
 	udpProtocol    = "udp"
-	mainPriority   = 32766
 	returnJournal  = "sourcereturn.gob"
 	cleanupTimeout = 30 * time.Second
 )
 
 // ErrInvalid indicates an invalid configuration or unreadable host or journal state.
-var ErrInvalid = errors.New("sourcereturn: invalid")
+var ErrInvalid = netown.ErrInvalid
 
 // ErrConflict indicates that the host cannot establish exclusive ownership
 // of a reserved resource, or that the observed host state changed.
-var ErrConflict = errors.New("sourcereturn: reservation conflict")
+var ErrConflict = netown.ErrConflict
 
 // ErrDenied indicates that the source or target failed admission checks.
 var ErrDenied = errors.New("sourcereturn: dial denied")
@@ -110,8 +110,6 @@ func (c Config) Validate() error {
 	return c.validateResources()
 }
 
-func reservedTable(id uint32) bool { return id >= 252 && id <= 255 }
-
 func (c Config) validateResources() error {
 	if c.Firewall != "" && (!c.lanOnly() || c.Firewall != legacySuffix && c.Firewall != compatSuffix && c.Firewall != defaultSuffix) {
 		return fmt.Errorf("%w: Firewall must select a supported LAN backend", ErrInvalid)
@@ -122,10 +120,10 @@ func (c Config) validateResources() error {
 	if c.StateDir != "" && !filepath.IsAbs(c.StateDir) {
 		return fmt.Errorf("%w: StateDir must be absolute", ErrInvalid)
 	}
-	if reservedTable(c.Table) {
+	if netown.ReservedTable(c.Table) {
 		return fmt.Errorf("%w: Table must be private", ErrInvalid)
 	}
-	if c.Priority >= mainPriority {
+	if c.Priority >= netown.MainPriority {
 		return fmt.Errorf("%w: Priority must precede main", ErrInvalid)
 	}
 	if c.MarkBit&(c.MarkBit-1) != 0 {

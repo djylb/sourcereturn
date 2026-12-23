@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,13 +17,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/djylb/sourcereturn/netown"
+
 	"github.com/djylb/cfgfile/statefile"
 	"github.com/djylb/lifecycle"
 )
 
 const claimName = "@sourcereturn"
-
-const commandTimeout = 4 * time.Second
 
 type dialerPlatform struct {
 	paused, renewalErr error
@@ -42,13 +41,13 @@ func (s *dialerPlatform) pauseLocked() error {
 
 type linuxSourceHost struct {
 	mu      sync.Mutex
-	repairs [repairLimit]time.Time
+	repairs netown.Budget
 	epoch   uint64
 	returnObjects
 
 	members    lanMembers
 	routing    Resources // immutable while TCP dials run concurrently with UDP updates
-	files      journalFiles
+	files      netown.Files
 	dir        string
 	interfaces func() ([]netip.Addr, error)
 	release    func()
@@ -56,15 +55,14 @@ type linuxSourceHost struct {
 
 // An abstract socket claim is released on crash and scoped to this netns.
 func sourceClaim(ctx context.Context, files statefile.OSFS) (func(), error) {
-	var lc net.ListenConfig
-	l, err := lc.Listen(ctx, "unix", claimName)
+	l, err := netown.Claim(ctx, claimName)
 	if err != nil {
-		return nil, &CheckError{Reason: ErrOwnerConflict, Object: "network namespace", Err: errors.Join(ErrConflict, err)}
+		return nil, err
 	}
 	lock, err := files.Lock("sourcereturn.lock")
 	if err != nil {
 		_ = l.Close()
-		return nil, diagnostic("state directory claim", err)
+		return nil, netown.Diagnostic("state directory claim", err)
 	}
 	return func() { _ = lock.Close(); _ = l.Close() }, nil
 }
@@ -138,7 +136,7 @@ func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &linuxSourceHost{release: release, files: files, dir: c.StateDir, interfaces: c.InterfaceAddrs}
+	h := &linuxSourceHost{release: release, files: files, dir: c.StateDir, interfaces: c.InterfaceAddrs, repairs: repairBudget()}
 	keep := false
 	defer func() {
 		if !keep {
@@ -157,10 +155,10 @@ func openSourceHost(ctx context.Context, c Config) (*linuxSourceHost, error) {
 	c.LANMark = report.Resources.LANMark
 	c.Table, c.Priority, c.MarkBit = report.Resources.Table, report.Resources.Priority, report.Resources.MarkBit
 	c.Reserved = Reservations{}
-	h.setState(sourceJournal{Config: c, Token: newToken(), Namespace: ns, Guard: h.state.Guard})
+	h.setState(sourceJournal{Config: c, Token: netown.NewToken(), Namespace: ns, Guard: h.state.Guard})
 	_, err = h.install(ctx)
-	if temporary(err) {
-		err = bounded(ctx, func(ctx context.Context) error { _, e := h.install(ctx); return e })
+	if netown.Temporary(err) {
+		err = netown.Bounded(ctx, func(ctx context.Context) error { _, e := h.install(ctx); return e })
 	}
 	if err == nil {
 		_, err = h.ensureGuard(ctx)
@@ -323,58 +321,12 @@ func (h *linuxSourceHost) close(ctx context.Context) error {
 	return nil
 }
 
-func returnCommand(ctx context.Context, stdin, name string, args ...string) (string, error) {
-	cctx, cancel := context.WithTimeout(ctx, commandTimeout)
-	defer cancel()
-	cmd := adminCommand(cctx, name)
-	if cmd == nil {
-		return "", ErrInvalid
-	}
-	cmd.Args = append(cmd.Args, args...)
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
-	cmd.Stdin = strings.NewReader(stdin)
-	b, err := cmd.Output()
-	if err != nil {
-		if ctxErr := cctx.Err(); ctxErr != nil {
-			return "", fmt.Errorf("%s: %w", name, ctxErr)
-		}
-		return "", diagnostic(name, err)
-	}
-	return string(b), nil
-}
-
+// Legacy xtables rules are invisible to nft. A host missing the reader
+// of a loaded family fails preflight.
 func (u *inventory) legacy(ctx context.Context, c Config) error {
-	// Legacy xtables rules are invisible to nft. Inspect each loaded
-	// legacy family; a host missing its reader fails preflight.
-	for _, p := range []struct{ file, tool string }{{"/proc/net/ip_tables_names", "iptables-legacy-save"}, {"/proc/net/ip6_tables_names", "ip6tables-legacy-save"}} {
-		b, e := os.ReadFile(p.file)
-		if errors.Is(e, fs.ErrNotExist) {
-			continue
-		}
-		if e != nil {
-			return e
-		}
-		if len(strings.TrimSpace(string(b))) == 0 {
-			continue
-		}
-		out, e := returnCommand(ctx, "", p.tool)
-		if e != nil {
-			return e
-		}
-		table := "?"
-		for line := range strings.Lines(strings.ToLower(out)) {
-			if v, ok := strings.CutPrefix(line, "*"); ok {
-				table = ruleName(strings.TrimSpace(v))
-			}
-			chain := "?"
-			if v, ok := strings.CutPrefix(line, "-a "); ok {
-				word, _, _ := strings.Cut(v, " ")
-				chain = ruleName(word)
-			}
-			u.firewall(c, line, fmt.Sprintf("%s table %s chain %s", p.tool, table, chain), true)
-		}
-	}
-	return nil
+	return netown.VisitLegacyRules(ctx, func(line netown.RuleLine) {
+		u.firewall(c, line.Text, line.String(), true)
+	})
 }
 
 func checkRPF() error {
@@ -395,47 +347,7 @@ func checkRPF() error {
 		rpf = max(rpf, n)
 	}
 	if rpf == 1 {
-		return conflict(ErrStrictRPF, "max(all,lo).rp_filter = 1")
-	}
-	return nil
-}
-
-func (u *inventory) tableNames() error {
-	paths := []string{"/etc/iproute2/rt_tables", "/usr/lib/iproute2/rt_tables"}
-	for _, d := range []string{"/etc/iproute2/rt_tables.d", "/usr/lib/iproute2/rt_tables.d"} {
-		entries, err := os.ReadDir(d)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if strings.HasSuffix(entry.Name(), ".conf") {
-				paths = append(paths, filepath.Join(d, entry.Name()))
-			}
-		}
-	}
-	for _, p := range paths {
-		b, e := fs.ReadFile(os.DirFS("/"), strings.TrimPrefix(p, "/"))
-		if errors.Is(e, fs.ErrNotExist) {
-			continue
-		}
-		if e != nil {
-			return e
-		}
-		for line := range strings.Lines(string(b)) {
-			content, _, _ := strings.Cut(line, "#")
-			fields := strings.Fields(content)
-			if len(fields) == 0 {
-				continue
-			}
-			n, e := strconv.ParseUint(fields[0], 0, 32)
-			if e != nil {
-				return fmt.Errorf("cannot verify reserved routing table number in %s: %w", p, e)
-			}
-			u.tables[uint32(n)] = p
-		}
+		return netown.Conflict(ErrStrictRPF, "max(all,lo).rp_filter = 1")
 	}
 	return nil
 }
@@ -447,38 +359,4 @@ func cloneLAN(list []Forwarded) []Forwarded {
 		out[i].UDP = slices.Clone(f.UDP)
 	}
 	return out
-}
-
-// Use a closed list of executable names. Each variant needs its own
-// argv[0] because a distribution may use one multicall binary.
-func adminCommand(ctx context.Context, name string) *exec.Cmd {
-	switch name {
-	case "nft":
-		return exec.CommandContext(ctx, "nft")
-	case "iptables-save":
-		return exec.CommandContext(ctx, "iptables-save")
-	case "iptables-restore":
-		return exec.CommandContext(ctx, "iptables-restore")
-	case "iptables-legacy-save":
-		return exec.CommandContext(ctx, "iptables-legacy-save")
-	case "iptables-legacy-restore":
-		return exec.CommandContext(ctx, "iptables-legacy-restore")
-	case "iptables-nft-save":
-		return exec.CommandContext(ctx, "iptables-nft-save")
-	case "iptables-nft-restore":
-		return exec.CommandContext(ctx, "iptables-nft-restore")
-	case "ip6tables-save":
-		return exec.CommandContext(ctx, "ip6tables-save")
-	case "ip6tables-restore":
-		return exec.CommandContext(ctx, "ip6tables-restore")
-	case "ip6tables-legacy-save":
-		return exec.CommandContext(ctx, "ip6tables-legacy-save")
-	case "ip6tables-legacy-restore":
-		return exec.CommandContext(ctx, "ip6tables-legacy-restore")
-	case "ip6tables-nft-save":
-		return exec.CommandContext(ctx, "ip6tables-nft-save")
-	case "ip6tables-nft-restore":
-		return exec.CommandContext(ctx, "ip6tables-nft-restore")
-	}
-	return nil
 }

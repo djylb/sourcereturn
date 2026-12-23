@@ -13,12 +13,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 func TestChoiceAndProof(t *testing.T) {
 	u := newInventory(Reservations{Tables: []uint32{1}, Priorities: []uint32{1}, MarkMask: 1})
-	u.tables[2] = "named table"
-	var rule ipRecord
+	u.Tables[2] = "named table"
+	var rule netown.RoutingRecord
 	if err := json.Unmarshal([]byte(`{"priority":2,"fwmark":"2","fwmask":"2","table":3}`), &rule); err != nil {
 		t.Fatal(err)
 	}
@@ -27,13 +29,13 @@ func TestChoiceAndProof(t *testing.T) {
 	}
 	u.firewall(Config{}, "ct mark set ct mark | 0x4", "nft", false)
 	u.firewall(Config{}, "-j CONNMARK --restore-mark --ctmask 8 --nfmask 16", "legacy", true)
-	u.useMask(32, "conntrack")
-	want := Resources{Table: 100000, Priority: 3, MarkBit: 64}
+	u.UseMask(32, "conntrack")
+	want := Resources{Table: 29100, Priority: 3, MarkBit: 1 << 29}
 	got, err := u.choose(Config{}, Resources{})
 	if err != nil || got != want {
 		t.Fatal(got, err)
 	}
-	last := Resources{Table: math.MaxUint32, Priority: mainPriority - 1, MarkBit: 1 << 31}
+	last := Resources{Table: math.MaxUint32, Priority: netown.MainPriority - 1, MarkBit: 1 << 31}
 	if got, err = u.choose(Config{}, last); err != nil || got != last {
 		t.Fatal(got, err)
 	}
@@ -56,12 +58,9 @@ func TestChoiceAndProof(t *testing.T) {
 
 func TestDiagnosticReasons(t *testing.T) {
 	for _, cause := range []error{fs.ErrPermission, &exec.ExitError{Stderr: []byte("Operation not permitted")}} {
-		if err := diagnostic("probe", cause); !errors.Is(err, cause) || !errors.Is(err, ErrPermissionDenied) {
+		if err := netown.Diagnostic("probe", cause); !errors.Is(err, cause) || !errors.Is(err, ErrPermissionDenied) {
 			t.Fatal(err)
 		}
-	}
-	if _, err := decodeFlow([]byte{0, 0, 0, 0, 1}); err == nil {
-		t.Fatal("truncated connection record")
 	}
 	c := systemConfig(filepath.Join(t.TempDir(), "absent"))
 	t.Setenv("PATH", t.TempDir())

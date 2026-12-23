@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/djylb/sourcereturn/netown"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -157,7 +159,7 @@ func (p *ipSourceObjects) applyTable(ctx context.Context, batch *strings.Builder
 			return err
 		}
 	}
-	_, err := returnCommand(ctx, batch.String(), "nft", "-f", "-")
+	_, err := netown.Command(ctx, batch.String(), "nft", "-f", "-")
 	return err
 }
 
@@ -221,7 +223,7 @@ func (m *lanMembers) renew(ctx context.Context, now time.Time) error {
 	}
 	if err := m.plan.elements(ctx, m.keys); err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return errors.Join(errMissing, err)
+			return errors.Join(netown.ErrMissing, err)
 		}
 		return err
 	}

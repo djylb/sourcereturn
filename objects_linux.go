@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 // A before-image of every occupied identity is obtained in one preflight.
@@ -41,7 +43,7 @@ type sourceInspection struct {
 
 type objectDriver interface {
 	inspect(ctx context.Context) (sourceInspection, error)
-	add(ctx context.Context, kind int) error
+	add(ctx context.Context, kind int, partial string, wrote *bool) error
 	remove(ctx context.Context, kind int, snapshot string) error
 	owns(kind int, snapshot string) bool
 }
@@ -83,135 +85,85 @@ func (j *sourceJournal) record(i int, value string) {
 	}
 }
 
+// returnObjects adapts the numbered objects and the journal to the
+// generic ownership engine.
 type returnObjects struct {
 	driver objectDriver
 	state  sourceJournal
 	save   func(sourceJournal) error
 }
 
-func (r *returnObjects) install(ctx context.Context) (bool, error) {
-	observed, err := r.driver.inspect(ctx)
-	if err != nil {
-		return false, err
-	}
-	return r.installObserved(ctx, observed)
+func (r *returnObjects) ledger() netown.Ledger[int] {
+	return netown.Ledger[int]{Driver: r, Record: r}
 }
 
-func (r *returnObjects) installObserved(ctx context.Context, observed sourceInspection) (bool, error) {
-	var err error
-	if observed.conflict != nil {
-		return false, observed.conflict
-	}
-	now := observed.objects
-	if err = r.verifyObserved(now); err != nil {
-		return false, err
-	}
-	restored := false
-	for i, s := range now {
-		if s != "" || !r.state.wants(i) {
-			continue
-		}
-		r.state.Pending = i + 1
-		if err = r.save(r.state); err != nil {
-			return restored, err
-		}
-		if p, ok := r.driver.(*ipSourceObjects); ok {
-			// A multi-interface or dual-stack install can commit only a
-			// prefix. Track acknowledgements on this writer alone.
-			writer := *p
-			writer.wrote = &restored
-			if i >= returnLAN {
-				err = writer.changeRouting(ctx, i, true, observed.partialLAN[i-returnLAN])
-			} else {
-				err = writer.add(ctx, i)
-			}
-		} else {
-			err = r.driver.add(ctx, i)
-		}
-		if err != nil {
-			return restored, mutationError(err)
-		}
-		restored = true
-		updated, e := r.driver.inspect(ctx)
-		if e != nil {
-			return restored, e
-		}
-		if updated.objects[i] == "" && updated.conflict == nil {
-			return restored, errMissing
-		}
-		if !r.driver.owns(i, updated.objects[i]) {
-			return restored, r.ownerConflict(i, "failed verification after add")
-		}
-		r.state.record(i, updated.objects[i])
-		r.state.Pending = 0
-		if err = r.save(r.state); err != nil {
-			return restored, err
-		}
-		if updated.conflict != nil {
-			return true, updated.conflict
-		}
-		// Keep the before-image of all other identities stable through the
-		// install. A successful create does not establish continued ownership
-		// of a rule or route that was replaced while we were adding it.
-		now[i] = updated.objects[i]
-		if err = verifyStable(now, updated); err != nil {
-			return true, err
+func (*returnObjects) Keys() []int {
+	return []int{returnRoute, returnRule, returnRoute6, returnRule6, returnNFT, returnLAN, returnLAN6}
+}
+
+func (r *returnObjects) Wants(i int) bool { return r.state.wants(i) }
+
+func (r *returnObjects) Describe(i int) string {
+	return fmt.Sprintf("%s (table %d, priority %d)", objectName(i), r.state.Config.Table, r.state.Config.Priority)
+}
+
+func (r *returnObjects) Inspect(ctx context.Context) (netown.Observation[int], error) {
+	now, err := r.driver.inspect(ctx)
+	return now.observation(), err
+}
+
+func (now *sourceInspection) observation() netown.Observation[int] {
+	out := netown.Observation[int]{Objects: make(map[int]string), Partial: make(map[int]string), Conflict: now.conflict}
+	for i, s := range now.objects {
+		if s != "" {
+			out.Objects[i] = s
 		}
 	}
-	return restored, nil
+	for i, s := range now.partialLAN {
+		if s != "" {
+			out.Partial[returnLAN+i] = s
+		}
+	}
+	if now.partial {
+		out.Partial[returnNFT] = now.objects[returnNFT]
+	}
+	return out
+}
+
+func (r *returnObjects) Add(ctx context.Context, i int, partial string, wrote *bool) error {
+	return r.driver.add(ctx, i, partial, wrote)
+}
+
+func (r *returnObjects) Remove(ctx context.Context, i int, snapshot string) error {
+	return r.driver.remove(ctx, i, snapshot)
+}
+
+func (r *returnObjects) Owns(i int, snapshot string) bool { return r.driver.owns(i, snapshot) }
+
+func (*returnObjects) Residue(i int, recorded, current string) bool {
+	return i == returnNFT && netown.FlushedTable(recorded, current)
+}
+
+func (r *returnObjects) Owned(i int) string              { return r.state.objects()[i] }
+func (r *returnObjects) SetOwned(i int, snapshot string) { r.state.record(i, snapshot) }
+func (r *returnObjects) Pending() (int, bool)            { return r.state.Pending - 1, r.state.Pending != 0 }
+func (r *returnObjects) SetPending(i int)                { r.state.Pending = i + 1 }
+func (r *returnObjects) ClearPending()                   { r.state.Pending = 0 }
+func (r *returnObjects) Save() error                     { return r.save(r.state) }
+
+func (r *returnObjects) install(ctx context.Context) (bool, error) {
+	l := r.ledger()
+	return l.Install(ctx)
+}
+
+func (r *returnObjects) installObserved(ctx context.Context, now sourceInspection) (bool, error) {
+	l := r.ledger()
+	return l.InstallObserved(ctx, now.observation())
 }
 
 func (r *returnObjects) undo(ctx context.Context) error {
-	var errs []error
-	for i := len(r.state.objects()) - 1; i >= 0; i-- {
-		if r.state.objects()[i] == "" && r.state.Pending != i+1 {
-			continue
-		}
-		if err := r.removeOwned(ctx, i); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		r.state.record(i, "")
-		if r.state.Pending == i+1 {
-			r.state.Pending = 0
-		}
-		if err := r.save(r.state); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// removeOwned deletes object i when it is still the one this process owns,
-// then reads it back. An object that is already gone counts as removed.
-func (r *returnObjects) removeOwned(ctx context.Context, i int) error {
-	observed, err := r.driver.inspect(ctx)
-	if err != nil {
-		return err
-	}
-	now := observed.objects[i]
-	complete := i != returnNFT || !observed.partial && !flushedTable(r.state.Owned[returnNFT], now)
-	if i >= returnLAN && observed.partialLAN[i-returnLAN] != "" {
-		now = observed.partialLAN[i-returnLAN]
-		complete = false
-	}
-	switch {
-	case now == "" && complete:
-		return nil
-	case complete && now != r.state.objects()[i] && (r.state.Pending != i+1 || !r.driver.owns(i, now)):
-		return r.ownerConflict(i, "retained due to unverified owner or content")
-	}
-	if err = r.driver.remove(ctx, i, now); err != nil {
-		return err
-	}
-	after, err := r.driver.inspect(ctx)
-	if err != nil {
-		return err
-	}
-	if after.objects[i] != "" || i >= returnLAN && after.partialLAN[i-returnLAN] != "" || i == returnNFT && after.partial {
-		return r.ownerConflict(i, "still present after removal")
-	}
-	return nil
+	l := r.ledger()
+	return l.Undo(ctx)
 }
 
 // release also withdraws owned routing objects when mark cleanup is
@@ -238,37 +190,6 @@ func (r *returnObjects) release(ctx context.Context, clearMarks func(verified bo
 	return errors.Join(markErr, r.undo(ctx))
 }
 
-func (r *returnObjects) ownerConflict(i int, detail string) error {
-	c := r.state.Config
-	return conflict(ErrOwnerConflict, fmt.Sprintf("%s (table %d, priority %d) %s", objectName(i), c.Table, c.Priority, detail))
-}
-
 func (j *sourceJournal) wants(i int) bool {
 	return j.Config.wants(i) || i < returnNFT && j.Routed[i/returnRoute6]
-}
-func (r *returnObjects) verifyObserved(now sourceObjects) error {
-	for i, s := range now {
-		if s != "" && r.state.Pending == i+1 && r.driver.owns(i, s) {
-			r.state.record(i, s)
-			r.state.Pending = 0
-			if err := r.save(r.state); err != nil {
-				return err
-			}
-		}
-		if s != "" && s != r.state.objects()[i] {
-			return r.ownerConflict(i, "occupied or replaced")
-		}
-	}
-	return nil
-}
-func verifyStable(now sourceObjects, updated sourceInspection) error {
-	for k, old := range now {
-		if old != "" && updated.objects[k] == "" {
-			return errMissing
-		}
-	}
-	if updated.objects != now {
-		return conflict(ErrOwnerConflict, "objects changed during installation")
-	}
-	return nil
 }

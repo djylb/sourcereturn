@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 func lanConfig(dir string) Config {
@@ -435,7 +437,7 @@ func TestForwardedConflicts(t *testing.T) {
 		"ct mark set ct mark & 0xffffd6ff ^ 0x0100":         0x2900,
 		"ct mark set meta mark & 0x100 | 0x200":             ^uint32(0),
 	} {
-		if got := nftMarkMask(line); got != want {
+		if got := netown.NFTMarkMask(line); got != want {
 			t.Fatalf("%s: got %#x want %#x", line, got, want)
 		}
 	}

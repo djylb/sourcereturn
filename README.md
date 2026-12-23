@@ -104,7 +104,7 @@ n, from, err := flow.ReadFrom(buffer)
 
 ## Choose resources
 
-Leave any of `Config.Table`, `Priority` and `MarkBit` zero to choose it automatically. Read the actual allocation from `d.Resources()`. The journal remembers the last choice across restarts. Each automatic field is reused while available. A fresh table search starts at 100000. Explicit values are checked and never silently changed.
+Leave any of `Config.Table`, `Priority` and `MarkBit` zero to choose it automatically. Read the actual allocation from `d.Resources()`. The journal remembers the last choice across restarts. Each automatic field is reused while available. A fresh table search starts at 29100. A fresh mark is bit 29, 26 or 31, or else the lowest free one. Explicit values are checked and never silently changed.
 
 | Field | Accepted explicit values | Selection checks |
 | --- | --- | --- |
@@ -166,6 +166,10 @@ Keep all process threads in the dialer's network namespace. Routing and connecti
 LAN-only configurations can instead use the active legacy or compatibility save and restore tools for each required family. The kernel needs mangle and nat tables, socket match revision 3 with transparent and socket mark restoration, mark, comment, conntrack and set matches, the mark target and timed IP and port hash sets. Each hash set grows on demand up to the 32-bit `maxelem` limit. Kernel memory and hash capacity can constrain it earlier. A full set returns an error matching `ErrTemporary`. No transparent proxy target is installed. Selection is automatic. Use `Config.Firewall` only to pin a tool suffix (`-legacy`, `-nft`, or `default` for unsuffixed tools). Preserve those tools for recovery. A retained native UDP guard prevents switching to this backend. Keep using the native writer or remove the guard explicitly once late replies have stopped. The writer waits for the table lock with a deadline, checks jumps and private chains, and leaves disputed chains and their referenced sets for manual resolution. Verify both directions on the target kernel. A later independent filter or a mixed installation can still change delivery.
 
 For local IPv4 targets, allow asymmetric loopback traffic. If the host rejects ordinary routes sourced from loopback, choose another dedicated local address. The library leaves global sysctls unchanged.
+
+## Own other objects
+
+Package [`netown`](netown) holds the parts that do not depend on source addresses: choosing free marks, tables and priorities, a journal tied to one boot and network namespace, an ownership ledger that installs, verifies and removes objects one by one, change notifications, a repair schedule and budget, and exact removal of tracked connections. The dialer uses the same package. A program that adds its own rules can use it to follow the same procedure.
 
 ## Tests
 

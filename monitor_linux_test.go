@@ -4,7 +4,6 @@ package sourcereturn
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -36,38 +35,13 @@ func testReload(t *testing.T) {
 	if err = events.SetDeadline(deadline); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"flush", tableWord, "inet", name}, {"flush", "ruleset"}, {"delete", tableWord, "inet", name}} {
+	const table = "table"
+	for _, args := range [][]string{{"flush", table, "inet", name}, {"flush", "ruleset"}, {"delete", table, "inet", name}} {
 		run("nft", args...)
 		waitCreation(t, events)
 		if _, err = d.observe(ctx, true); err != nil {
 			t.Fatal(err)
 		}
-	}
-}
-func TestRepairSchedule(t *testing.T) {
-	var r repairSchedule
-	start := time.Unix(1000, 0)
-	for n := range 12 {
-		r.notice(start.Add(time.Duration(n) * 400 * time.Millisecond))
-	}
-	if !r.due.Equal(start.Add(maxMerge)) {
-		t.Fatal(r)
-	}
-	var h linuxSourceHost
-	for i := range repairLimit {
-		now := start.Add(time.Duration(i) * maxMerge)
-		if err := h.allowRepair(now, "test"); err != nil {
-			t.Fatal(err)
-		}
-		h.recordRepair(now)
-		r.result(now, true, nil)
-		r.notice(now)
-		if delay := r.due.Sub(now); delay < mergeInterval || delay > maxMerge {
-			t.Fatal(delay)
-		}
-	}
-	if !errors.Is(h.allowRepair(start.Add(30*time.Second), "test"), ErrReloadLimit) || h.allowRepair(start.Add(repairWindow), "test") != nil {
-		t.Fatal(h.repairs)
 	}
 }
 

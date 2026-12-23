@@ -5,13 +5,13 @@ package sourcereturn
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 // Guards outlive the routing plan. A port remains protected even when
@@ -32,12 +32,6 @@ type udpChange struct {
 	Guard   udpGuard
 	Targets []netip.AddrPort
 	Live    bool
-}
-
-func newToken() string {
-	var nonce [16]byte
-	_, _ = rand.Read(nonce[:])
-	return hex.EncodeToString(nonce[:])
 }
 
 func udpPorts(prior []udpPort, targets []netip.AddrPort) []udpPort {
@@ -82,17 +76,17 @@ func (g udpGuard) table() string {
 }
 
 func (g udpGuard) owns(snapshot string) bool {
-	return g.Token != "" && nftHandles(snapshot) && normalizeNFT(snapshot) == normalizeNFT(g.table())
+	return g.Token != "" && netown.NFTHandles(snapshot) && netown.NormalizeNFT(snapshot) == netown.NormalizeNFT(g.table())
 }
 
-func guardConflict() error { return conflict(ErrOwnerConflict, "inet "+guardName) }
+func guardConflict() error { return netown.Conflict(ErrOwnerConflict, "inet "+guardName) }
 
 func deleteTable(snapshot string) (string, error) {
 	if snapshot == "" {
 		return "", nil
 	}
 	head, _, _ := strings.Cut(snapshot, "\n")
-	id, err := nftHandle(head)
+	id, err := netown.NFTHandle(head)
 	if err != nil {
 		return "", err
 	}
@@ -100,7 +94,7 @@ func deleteTable(snapshot string) (string, error) {
 }
 
 func (j *sourceJournal) batch(now sourceInspection, next *udpChange) (string, error) {
-	if now.guard != "" && now.guard != j.Guard.Snapshot && !flushedTable(j.Guard.Snapshot, now.guard) {
+	if now.guard != "" && now.guard != j.Guard.Snapshot && !netown.FlushedTable(j.Guard.Snapshot, now.guard) {
 		return "", guardConflict()
 	}
 	script, err := deleteTable(now.guard)
@@ -113,7 +107,7 @@ func (j *sourceJournal) batch(now sourceInspection, next *udpChange) (string, er
 	if next.Live {
 		current := now.objects[returnNFT]
 		if current == "" || current != j.Owned[returnNFT] {
-			return "", conflict(ErrOwnerConflict, "nft table")
+			return "", netown.Conflict(ErrOwnerConflict, "nft table")
 		}
 		remove, e := deleteTable(current)
 		if e != nil {
@@ -143,10 +137,10 @@ func (h *linuxSourceHost) updateNFT(ctx context.Context, now sourceInspection, n
 		batch.WriteString(script)
 		applyErr = h.plan().applyTable(ctx, &batch)
 	} else {
-		_, applyErr = returnCommand(ctx, script, "nft", "-f", "-")
+		_, applyErr = netown.Command(ctx, script, "nft", "-f", "-")
 	}
 	// Cancellation may race a kernel commit. Resolve before admitting flows.
-	verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
+	verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), netown.CommandTimeout)
 	defer cancel()
 	committed, err := h.resolveNFT(verify)
 	if err != nil {
@@ -158,7 +152,7 @@ func (h *linuxSourceHost) updateNFT(ctx context.Context, now sourceInspection, n
 	if applyErr != nil {
 		return false, applyErr
 	}
-	return true, errMissing
+	return true, netown.ErrMissing
 }
 
 func (h *linuxSourceHost) resolveNFT(ctx context.Context) (bool, error) {
@@ -174,7 +168,7 @@ func (h *linuxSourceHost) resolveNFT(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	committed := next.Guard.owns(now.guard) || next.Guard.Token == "" && now.guard == ""
-	if !committed && now.guard != "" && now.guard != j.Guard.Snapshot && !flushedTable(j.Guard.Snapshot, now.guard) {
+	if !committed && now.guard != "" && now.guard != j.Guard.Snapshot && !netown.FlushedTable(j.Guard.Snapshot, now.guard) {
 		return false, guardConflict()
 	}
 	if committed {
@@ -184,7 +178,7 @@ func (h *linuxSourceHost) resolveNFT(ctx context.Context) (bool, error) {
 			plan.cfg.DedicatedUDP = next.Targets
 			actual := now.objects[returnNFT]
 			if actual != "" && !plan.ownsNFT(actual) {
-				return false, conflict(ErrOwnerConflict, "nft table")
+				return false, netown.Conflict(ErrOwnerConflict, "nft table")
 			}
 			j.Config = plan.cfg
 			j.Owned[returnNFT] = actual
@@ -214,7 +208,7 @@ func (h *linuxSourceHost) ensureGuard(ctx context.Context) (bool, error) {
 	if now.guard != "" && now.guard == g.Snapshot && slices.Equal(ports, g.Ports) {
 		return false, nil
 	}
-	next := udpChange{Guard: udpGuard{Ports: ports, Token: newToken()}}
+	next := udpChange{Guard: udpGuard{Ports: ports, Token: netown.NewToken()}}
 	return h.updateNFT(ctx, now, &next)
 }
 

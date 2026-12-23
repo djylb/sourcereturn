@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/netip"
 	"syscall"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 // RTM_GETROUTE with RTM_F_FIB_MATCH, equivalent to ip route get fibmatch.
@@ -22,7 +24,7 @@ func checkRoutes(ctx context.Context, source netip.Addr, target netip.AddrPort, 
 	}
 	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, syscall.NETLINK_ROUTE)
 	if err != nil {
-		return diagnostic("NETLINK_ROUTE", err)
+		return netown.Diagnostic("NETLINK_ROUTE", err)
 	}
 	defer func() { _ = syscall.Close(fd) }()
 	for _, mark := range []uint32{0, r.MarkBit} {

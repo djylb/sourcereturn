@@ -4,17 +4,11 @@ package sourcereturn
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
-	"fmt"
 	"log/slog"
-	"math"
-	"strings"
 	"time"
 
-	"github.com/mdlayher/netlink"
-	"golang.org/x/net/bpf"
-	"golang.org/x/sys/unix"
+	"github.com/djylb/sourcereturn/netown"
 )
 
 const (
@@ -22,71 +16,7 @@ const (
 	repairLimit   = 5
 	mergeInterval = time.Second
 	maxMerge      = 5 * time.Second
-	tableWord     = "table"
 )
-
-type eventSocket interface {
-	Receive() ([]netlink.Message, error)
-	Close() error
-}
-
-// Filter member churn before it fills the socket receive queue. BPF
-// loads network byte order, while nlmsg_type is a native-endian field.
-func eventFilter() []bpf.Instruction {
-	const typeOffset, typeWidth = 4, 2
-	code := []bpf.Instruction{bpf.LoadAbsolute{Off: typeOffset, Size: typeWidth}}
-	for _, op := range []uint16{unix.NFT_MSG_NEWSETELEM, unix.NFT_MSG_DELSETELEM, unix.NFT_MSG_NEWGEN} {
-		id := binary.NativeEndian.AppendUint16(nil, unix.NFNL_SUBSYS_NFTABLES<<8|op)
-		code = append(code, bpf.JumpIf{Cond: bpf.JumpEqual, Val: uint32(binary.BigEndian.Uint16(id)), SkipFalse: 1}, bpf.RetConstant{Val: 0})
-	}
-	return append(code, bpf.RetConstant{Val: math.MaxUint32})
-}
-
-func openEvents() eventSocket {
-	c, err := netlink.Dial(unix.NETLINK_NETFILTER, &netlink.Config{Groups: 1 << (unix.NFNLGRP_NFTABLES - 1)})
-	if err != nil {
-		return nil
-	}
-	if filter, e := bpf.Assemble(eventFilter()); e == nil {
-		// Restricted hosts can still filter notifications in userspace.
-		if e = c.SetBPF(filter); e != nil {
-			slog.Debug("firewall event filter unavailable", "error", e)
-		}
-	}
-	return c
-}
-
-func requestCheck(ch chan<- struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
-}
-
-func receiveEvents(ctx context.Context, c eventSocket, ch chan<- struct{}) {
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-	defer func() {
-		if stop() {
-			_ = c.Close()
-		}
-	}()
-	for ctx.Err() == nil {
-		msgs, err := c.Receive()
-		if err != nil {
-			requestCheck(ch)
-			if errors.Is(err, unix.ENOBUFS) {
-				continue
-			}
-			return
-		}
-		for _, m := range msgs {
-			switch uint16(m.Header.Type) & 0xff {
-			case unix.NFT_MSG_DELTABLE, unix.NFT_MSG_DELCHAIN, unix.NFT_MSG_DELRULE, unix.NFT_MSG_DELSET:
-				requestCheck(ch)
-			}
-		}
-	}
-}
 
 // Subscribe before Open returns. Recheck after any gap in coverage.
 func (s *Dialer) notifications() chan struct{} {
@@ -94,9 +24,9 @@ func (s *Dialer) notifications() chan struct{} {
 	if s.cfg.Firewall != "" {
 		return ch
 	}
-	c := openEvents()
+	c := netown.OpenEvents()
 	err := s.scope.Go("firewall events", func(ctx context.Context) error {
-		return listenEvents(ctx, c, ch, openEvents)
+		return netown.ListenEvents(ctx, c, ch, mergeInterval, netown.OpenEvents)
 	})
 	if err != nil && c != nil {
 		_ = c.Close()
@@ -104,60 +34,12 @@ func (s *Dialer) notifications() chan struct{} {
 	return ch
 }
 
-func listenEvents(ctx context.Context, c eventSocket, ch chan<- struct{}, open func() eventSocket) error {
-	for {
-		if c != nil {
-			receiveEvents(ctx, c, ch)
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(mergeInterval):
-			c = open()
-			if c != nil {
-				requestCheck(ch)
-			}
-		}
-	}
+func repairBudget() netown.Budget {
+	return netown.Budget{Limit: repairLimit, Window: repairWindow}
 }
 
-type repairSchedule struct {
-	first, due, last time.Time
-	spacing, retry   time.Duration
-}
-
-func (r *repairSchedule) notice(now time.Time) {
-	if r.first.IsZero() {
-		r.first = now
-	}
-	r.due = now.Add(mergeInterval)
-	if limit := r.first.Add(maxMerge); r.due.After(limit) {
-		r.due = limit
-	}
-	if earliest := r.last.Add(r.spacing); r.due.Before(earliest) {
-		r.due = earliest
-	}
-}
-
-func (r *repairSchedule) result(now time.Time, restored bool, err error) {
-	if errors.Is(err, errMissing) && r.first.IsZero() {
-		r.notice(now)
-		return
-	}
-	if err != nil {
-		const minRetry = 100 * time.Millisecond
-		r.retry = min(maxMerge, max(minRetry, backoffFactor*r.retry))
-		r.due = now.Add(r.retry)
-		return
-	}
-	r.due, r.first, r.retry = time.Time{}, time.Time{}, 0
-	if restored {
-		if now.Sub(r.last) >= repairWindow {
-			r.spacing = 0
-		}
-		r.last = now
-		r.spacing = min(maxMerge, max(mergeInterval, r.spacing*backoffFactor))
-	}
+func newSchedule() netown.Schedule {
+	return netown.Schedule{Merge: mergeInterval, MaxMerge: maxMerge, Window: repairWindow}
 }
 
 func (s *Dialer) watch(ctx context.Context, notices <-chan struct{}) error {
@@ -165,25 +47,25 @@ func (s *Dialer) watch(ctx context.Context, notices <-chan struct{}) error {
 	defer tick.Stop()
 	timer := time.NewTimer(mergeInterval)
 	defer timer.Stop()
-	var schedule repairSchedule
+	schedule := newSchedule()
 	for {
 		var edge <-chan time.Time
-		if !schedule.due.IsZero() {
-			timer.Reset(time.Until(schedule.due))
+		if !schedule.Due().IsZero() {
+			timer.Reset(time.Until(schedule.Due()))
 			edge = timer.C
 		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-notices:
-			if edge != nil && time.Now().Before(schedule.due) {
-				if schedule.retry == 0 {
-					schedule.notice(time.Now())
+			if edge != nil && time.Now().Before(schedule.Due()) {
+				if !schedule.Retrying() {
+					schedule.Notice(time.Now())
 				}
 				continue
 			}
 		case <-tick.C:
-			if edge != nil && time.Now().Before(schedule.due) {
+			if edge != nil && time.Now().Before(schedule.Due()) {
 				continue
 			}
 		case <-edge:
@@ -192,13 +74,13 @@ func (s *Dialer) watch(ctx context.Context, notices <-chan struct{}) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err != nil && !temporary(err) {
+		if err != nil && !netown.Temporary(err) {
 			s.withdraw(ctx, err)
 			slog.Error("sourcereturn stopped", "error", s.Err())
 			return nil
 		}
 
-		schedule.result(time.Now(), restored, err)
+		schedule.Result(time.Now(), restored, err)
 		if restored {
 			slog.Warn("sourcereturn restored missing owned objects")
 		}
@@ -256,7 +138,7 @@ func (s *Dialer) renewLeases(ctx context.Context, notices chan<- struct{}, renew
 			}
 			s.setPause(&s.renewalErr, err)
 			if err != nil {
-				requestCheck(notices)
+				netown.RequestCheck(notices)
 				timer.Reset(maxMerge)
 			} else {
 				timer.Reset(refreshInterval)
@@ -265,18 +147,14 @@ func (s *Dialer) renewLeases(ctx context.Context, notices chan<- struct{}, renew
 	}
 }
 
-// A process ID is unavailable from the readback. Name the affected
-// reservation and any displaced jump rather than guessing its writer.
-func (h *linuxSourceHost) allowRepair(now time.Time, object string) error {
-	if now.Sub(h.repairs[0]) < repairWindow {
-		return conflict(ErrReloadLimit, fmt.Sprintf("%s changed more than %d times in %v", object, repairLimit, repairWindow))
-	}
-	return nil
-}
 func (h *linuxSourceHost) recordRepair(now time.Time) {
 	h.epoch++
-	copy(h.repairs[:], h.repairs[1:])
-	h.repairs[repairLimit-1] = now
+	h.repairs.Spend(now)
+}
+
+func (h *linuxSourceHost) verify(now sourceInspection) error {
+	l := h.ledger()
+	return l.Verify(now.observation())
 }
 
 func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, write bool, now time.Time) (bool, error) {
@@ -288,7 +166,7 @@ func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, 
 	if j.Config.Firewall != "" {
 		name = "iptables " + j.Config.Firewall + " jumps for " + j.Token[:16]
 	}
-	flushed := flushedTable(j.Owned[returnNFT], current.objects[returnNFT])
+	flushed := netown.FlushedTable(j.Owned[returnNFT], current.objects[returnNFT])
 	missing := current.partial || flushed
 	for i := range current.objects {
 		if j.wants(i) && current.objects[i] == "" {
@@ -298,7 +176,7 @@ func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, 
 			}
 		}
 	}
-	if j.Guard.Token != "" && (current.guard == "" || flushedTable(j.Guard.Snapshot, current.guard)) {
+	if j.Guard.Token != "" && (current.guard == "" || netown.FlushedTable(j.Guard.Snapshot, current.guard)) {
 		name = guardName
 		missing = true
 	}
@@ -306,12 +184,12 @@ func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, 
 		if j.Guard.Token != "" && current.guard != j.Guard.Snapshot {
 			return false, guardConflict()
 		}
-		return false, h.verifyObserved(current.objects)
+		return false, h.verify(current)
 	}
 	if !write {
-		return false, errMissing
+		return false, netown.ErrMissing
 	}
-	if err := h.allowRepair(now, name); err != nil {
+	if err := h.repairs.Allow(now, name); err != nil {
 		return false, err
 	}
 	wrote := false
@@ -322,7 +200,7 @@ func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, 
 	}()
 	if flushed {
 		if err := h.driver.remove(ctx, returnNFT, current.objects[returnNFT]); err != nil {
-			return false, mutationError(err)
+			return false, netown.MutationError(err)
 		}
 		wrote = true
 		current.objects[returnNFT] = ""
@@ -330,29 +208,9 @@ func (h *linuxSourceHost) repair(ctx context.Context, current sourceInspection, 
 	fixed, err := h.ensureGuard(ctx)
 	wrote = wrote || fixed
 	if err != nil {
-		return false, mutationError(err)
+		return false, netown.MutationError(err)
 	}
 	repaired, err := h.installObserved(ctx, current)
 	wrote = wrote || repaired
 	return wrote && err == nil, err
-}
-
-// Flush removes the rules but retains the table, owner comment, sets,
-// chains and handles. A single extra rule or changed handle is foreign.
-func flushedTable(old, current string) bool {
-	if old == "" || current == "" || old == current {
-		return false
-	}
-	var skeleton strings.Builder
-	for line := range strings.Lines(old) {
-		if strings.Contains(line, "# handle ") {
-			switch strings.Fields(line)[0] {
-			case tableWord, "chain", setWord:
-			default:
-				continue
-			}
-		}
-		skeleton.WriteString(line)
-	}
-	return skeleton.String() == current
 }

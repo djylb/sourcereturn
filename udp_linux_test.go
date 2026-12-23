@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/djylb/sourcereturn/netown"
 )
 
 const (
@@ -36,7 +38,7 @@ func udpFixture(t *testing.T, run func(string, ...string) string) Config {
 	for i, addr := range []string{"192.0.2.3", alternateV6} {
 		backend := netip.MustParseAddr(addr)
 		// Force a source different from the endpoint used for injection.
-		run("ip", familyArg(i == 1), "route", "add", []string{clientIPv4, clientIPv6}[i], "dev", "outside", "src", c.DedicatedTCP[i].Addr().String())
+		run("ip", netown.FamilyArg(i == 1), "route", "add", []string{clientIPv4, clientIPv6}[i], "dev", "outside", "src", c.DedicatedTCP[i].Addr().String())
 		for _, port := range []uint16{wildcardPort, fixedPort, closedPort} {
 			c.DedicatedUDP = append(c.DedicatedUDP, netip.AddrPortFrom(backend, port))
 		}

@@ -4,7 +4,6 @@ package sourcereturn
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -15,8 +14,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/mdlayher/netlink"
-	"golang.org/x/net/bpf"
+	"github.com/djylb/sourcereturn/netown"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -131,7 +130,7 @@ func TestRevocationBeforeWriter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	cfg := lanConfig("")
-	h := &linuxSourceHost{state: sourceJournal{Config: cfg}}
+	h := &linuxSourceHost{state: sourceJournal{Config: cfg}, repairs: repairBudget()}
 	d := &Dialer{host: h, cfg: cfg, done: make(chan struct{})}
 	d.updates = make(chan struct{}, 1)
 	a, child, err := d.startAttempt(ctx, tcpProtocol, cfg.Forwarded[0].TCP[:1], false)
@@ -189,11 +188,11 @@ type disappearingObject struct {
 	busy bool
 }
 
-func (f *disappearingObject) add(ctx context.Context, i int) error {
+func (f *disappearingObject) add(ctx context.Context, i int, partial string, wrote *bool) error {
 	if f.busy {
 		return unix.EBUSY
 	}
-	return f.returnFixture.add(ctx, i)
+	return f.returnFixture.add(ctx, i, partial, wrote)
 }
 
 func (*disappearingObject) inspect(context.Context) (sourceInspection, error) {
@@ -202,13 +201,10 @@ func (*disappearingObject) inspect(context.Context) (sourceInspection, error) {
 
 func TestRepairCountsWrites(t *testing.T) {
 	f := &disappearingObject{busy: true}
-	var h linuxSourceHost
-	h.driver = f
-	h.state.Config = fixtureConfig()
-	h.save = func(sourceJournal) error { return nil }
+	h := linuxSourceHost{repairs: repairBudget(), driver: f, state: sourceJournal{Config: fixtureConfig()}, save: func(sourceJournal) error { return nil }}
 	h.state.record(returnRoute, fixtureOwned)
 	now := time.Unix(5000, 0)
-	for _, cause := range []error{unix.EBUSY, errMissing} {
+	for _, cause := range []error{unix.EBUSY, netown.ErrMissing} {
 		for range repairLimit {
 			if fixed, err := h.repair(t.Context(), sourceInspection{}, true, now); fixed || !errors.Is(err, cause) {
 				t.Fatal(fixed, err, cause)
@@ -266,68 +262,15 @@ func TestRenewDuringPause(t *testing.T) {
 	})
 }
 
-type eventFixture struct {
-	read   func() error
-	closed bool
-}
-
-func (f *eventFixture) Receive() ([]netlink.Message, error) { return nil, f.read() }
-func (f *eventFixture) Close() error                        { f.closed = true; return nil }
-
-func TestEventRecovery(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		ch := make(chan struct{}, 1)
-		reads, opens := 0, 0
-		first := &eventFixture{read: func() error {
-			reads++
-			if reads == 1 {
-				return unix.ENOBUFS
-			}
-			if len(ch) != 1 {
-				t.Error("overflow did not request readback")
-			}
-			return unix.EIO
-		}}
-		next := &eventFixture{read: func() error { cancel(); return net.ErrClosed }}
-		err := listenEvents(ctx, first, ch, func() eventSocket {
-			opens++
-			if opens == 1 {
-				return nil
-			}
-			return next
-		})
-		synctest.Wait()
-		if err != nil || reads != 2 || opens != 2 || !first.closed || !next.closed {
-			t.Fatal(err, reads, opens, first.closed, next.closed)
-		}
-	})
-}
-
-func TestEventFilter(t *testing.T) {
-	vm, err := bpf.NewVM(eventFilter())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for op, wake := range map[uint16]bool{unix.NFT_MSG_DELSETELEM: false, unix.NFT_MSG_NEWSETELEM: false, unix.NFT_MSG_NEWGEN: false, unix.NFT_MSG_DELSET: true, unix.NFT_MSG_DELRULE: true} {
-		data := make([]byte, unix.NLMSG_HDRLEN)
-		binary.NativeEndian.PutUint16(data[4:], unix.NFNL_SUBSYS_NFTABLES<<8|op)
-		if n, e := vm.Run(data); e != nil || (n != 0) != wake {
-			t.Fatal(op, n, e)
-		}
-	}
-}
-
 func TestTemporaryFailures(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	err := exec.CommandContext(ctx, "sh", "-c", "kill -TERM $$").Run()
-	if err == nil || !temporary(diagnostic("tool", err)) {
+	if err == nil || !netown.Temporary(netown.Diagnostic("tool", err)) {
 		t.Fatal(err)
 	}
 	for _, cause := range []error{unix.EMFILE, unix.ENFILE, unix.ENOMEM, unix.ENOBUFS} {
-		if !temporary(diagnostic("readback", cause)) {
+		if !netown.Temporary(netown.Diagnostic("readback", cause)) {
 			t.Fatal(cause)
 		}
 	}

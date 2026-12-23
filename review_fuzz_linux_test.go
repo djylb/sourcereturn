@@ -21,7 +21,7 @@ func FuzzReviewFirewallCommentSemantics(f *testing.F) {
 		base := fmt.Sprintf("meta mark set meta mark | %#x", bit)
 		u := newInventory(Reservations{})
 		u.firewall(Config{}, base+" comment "+strconv.Quote(comment), "rule", false)
-		for i, owner := range u.marks {
+		for i, owner := range u.Marks {
 			if (owner != "") != (uint32(1)<<i == bit) {
 				t.Fatalf("comment changed bit %d reservation", i)
 			}

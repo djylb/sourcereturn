@@ -9,35 +9,11 @@ import (
 	"io/fs"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
-)
 
-func diagnostic(object string, err error) error {
-	if err == nil {
-		return nil
-	}
-	if _, ok := errors.AsType[*CheckError](err); ok {
-		return err
-	}
-	reason := ErrCheckFailed
-	switch {
-	case errors.Is(err, exec.ErrNotFound):
-		reason = ErrToolMissing
-	case errors.Is(err, fs.ErrPermission):
-		reason = ErrPermissionDenied
-	default:
-		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-			stderr := strings.ToLower(string(exit.Stderr))
-			if strings.Contains(stderr, "permission denied") || strings.Contains(stderr, "operation not permitted") || strings.Contains(stderr, "must be root") {
-				reason = ErrPermissionDenied
-			}
-		}
-	}
-	return &CheckError{Reason: reason, Object: object, Err: err}
-}
+	"github.com/djylb/sourcereturn/netown"
+)
 
 func preview(ctx context.Context, c Config, sources []netip.Addr) (Report, error) {
 	if err := ctx.Err(); err != nil {
@@ -74,16 +50,16 @@ func preview(ctx context.Context, c Config, sources []netip.Addr) (Report, error
 // Installation and recovery then inspect the selected identities exactly.
 func evaluate(ctx context.Context, c Config, last sourceJournal, sources []netip.Addr) Report {
 	if c.Firewall != "" && last.Guard.Token != "" {
-		return Report{Shared: conflict(ErrTargetConflict, "retained native UDP guard requires nftables until explicitly removed")}
+		return Report{Shared: netown.Conflict(ErrTargetConflict, "retained native UDP guard requires nftables until explicitly removed")}
 	}
 	scan := c
 	scan.Table, scan.Priority, scan.MarkBit = 0, 0, 0
 	now, err := (&ipSourceObjects{cfg: scan}).inspect(ctx)
 	u := now.used
-	r := Report{Shared: errors.Join(diagnostic("routing and nftables", err), now.conflict)}
+	r := Report{Shared: errors.Join(netown.Diagnostic("routing and nftables", err), now.conflict)}
 	if err == nil {
 		err = u.external(ctx, c, false)
-		r.Shared = errors.Join(r.Shared, diagnostic("external reservations", err))
+		r.Shared = errors.Join(r.Shared, netown.Diagnostic("external reservations", err))
 	}
 	if r.Shared == nil {
 		r.Resources, err = u.choose(c, last.Preferred)
@@ -96,13 +72,13 @@ func evaluate(ctx context.Context, c Config, last sourceJournal, sources []netip
 		}
 	}
 	addrs, err := c.InterfaceAddrs()
-	r.Shared = errors.Join(r.Shared, diagnostic("interface addresses", err))
+	r.Shared = errors.Join(r.Shared, netown.Diagnostic("interface addresses", err))
 	r.checkEndpoints(ctx, c, u, addrs, sources, true)
 	return r
 }
 
 func (u *inventory) external(ctx context.Context, c Config, active bool) error {
-	if err := u.tableNames(); err != nil {
+	if err := u.UseTableNames(); err != nil {
 		return err
 	}
 	if c.Firewall != "" {
@@ -123,7 +99,7 @@ func (h *linuxSourceHost) checkConfig(ctx context.Context, c Config, active *Tar
 		u = newInventory(c.Reserved)
 	}
 	if err := u.external(ctx, c, true); err != nil {
-		return diagnostic("external reservations", err)
+		return netown.Diagnostic("external reservations", err)
 	}
 	if _, err := u.choose(c, Resources{}); err != nil {
 		return err
@@ -155,7 +131,7 @@ func (r *Report) checkEndpoints(ctx context.Context, c Config, u *inventory, add
 			}
 		}
 		if i == 0 && c.wants(returnRule) {
-			f.Err = errors.Join(f.Err, diagnostic("rp_filter", checkRPF()))
+			f.Err = errors.Join(f.Err, netown.Diagnostic("rp_filter", checkRPF()))
 		}
 		for _, group := range c.groups() {
 			if group.lan && !startup || !hasFamily(group.targets, i == 1) {
@@ -163,7 +139,7 @@ func (r *Report) checkEndpoints(ctx context.Context, c Config, u *inventory, add
 			}
 			var probe error
 			if startup {
-				probe = diagnostic(fmt.Sprintf("IPv%d transparent %s", f.Version, group.protocol), probeSocket(i == 1, r.Resources.MarkBit, group.protocol))
+				probe = netown.Diagnostic(fmt.Sprintf("IPv%d transparent %s", f.Version, group.protocol), probeSocket(i == 1, r.Resources.MarkBit, group.protocol))
 			}
 			for _, ap := range group.targets {
 				if ap.Addr().Is6() != (i == 1) {
@@ -181,11 +157,11 @@ func (u *inventory) targetChecks(ctx context.Context, ap netip.AddrPort, protoco
 	base := errors.Join(probe, u.blocked[endpoint{protocol, ap}])
 	if lan != "" {
 		if assigned(addrs, ap.Addr()) {
-			base = errors.Join(base, conflict(ErrTargetConflict, ap.String()))
+			base = errors.Join(base, netown.Conflict(ErrTargetConflict, ap.String()))
 		}
 		base = errors.Join(base, checkLAN(ctx, netip.Addr{}, ap, protocol, Resources{}, lan))
 	} else if !assigned(addrs, ap.Addr()) {
-		base = errors.Join(base, conflict(ErrNotLocal, ap.String()))
+		base = errors.Join(base, netown.Conflict(ErrNotLocal, ap.String()))
 	}
 	var checks []TargetCheck
 	for _, src := range sources {
@@ -209,14 +185,12 @@ func (u *inventory) targetChecks(ctx context.Context, ap netip.AddrPort, protoco
 // Read the namespace socket listing without binding or connecting.
 // Only the locked Open can establish exclusive ownership.
 func previewClaims(dir string) error {
-	b, err := os.ReadFile("/proc/net/unix")
+	claimed, err := netown.Claimed(claimName)
 	if err != nil {
-		return diagnostic("namespace claim", err)
+		return err
 	}
-	for line := range strings.Lines(string(b)) {
-		if strings.HasSuffix(strings.TrimSpace(line), " "+claimName) {
-			return conflict(ErrOwnerConflict, "network namespace")
-		}
+	if claimed {
+		return netown.Conflict(ErrOwnerConflict, "network namespace")
 	}
 	if dir == "" {
 		return nil
@@ -229,18 +203,14 @@ func previewClaims(dir string) error {
 			continue
 		}
 		if e != nil {
-			return diagnostic("state directory", e)
+			return netown.Diagnostic("state directory", e)
 		}
 		if !info.IsDir() {
-			return diagnostic("state directory", ErrInvalid)
+			return netown.Diagnostic("state directory", ErrInvalid)
 		}
 		const writeSearch = 3
-		return diagnostic("state directory", syscall.Access(dir, writeSearch))
+		return netown.Diagnostic("state directory", syscall.Access(dir, writeSearch))
 	}
-}
-
-func conflict(reason ReasonError, object string) error {
-	return &CheckError{Reason: reason, Object: object, Err: ErrConflict}
 }
 
 func (r *Report) result() error {

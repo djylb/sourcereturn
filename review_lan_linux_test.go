@@ -3,9 +3,11 @@
 package sourcereturn
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/base64"
+	"encoding/gob"
 	"errors"
 	"net"
 	"net/netip"
@@ -34,7 +36,11 @@ func TestFiveObjectJournal(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := linuxSourceHost{dir: "/example"}
-			if err = h.loadJournal(b); err != nil {
+			var j sourceJournal
+			if err = gob.NewDecoder(bytes.NewReader(b)).Decode(&j); err != nil {
+				t.Fatal(err)
+			}
+			if err = h.loadJournal(j); err != nil {
 				t.Fatal(err)
 			}
 			if (h.state.Owned[returnNFT] != "") != (name == activeFixture) || h.state.Active != (name == activeFixture) || (h.state.Pending == returnNFT+1) != (name == pendingFixture) || (h.state.Guard.Token != "") != (name != "clean") {

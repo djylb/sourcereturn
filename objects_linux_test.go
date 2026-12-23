@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djylb/sourcereturn/netown"
+
 	"github.com/djylb/lifecycle"
 )
 
@@ -32,7 +34,7 @@ type returnFixture struct {
 func (f *returnFixture) inspect(context.Context) (sourceInspection, error) {
 	return sourceInspection{objects: f.now, conflict: f.conflict}, nil
 }
-func (f *returnFixture) add(_ context.Context, i int) error {
+func (f *returnFixture) add(_ context.Context, i int, _ string, _ *bool) error {
 	if f.fail == i+1 {
 		return fs.ErrPermission
 	}
@@ -111,11 +113,11 @@ func TestDialerRetainsForeignObjects(t *testing.T) {
 // Change an earlier identity between preflight and a later create's readback.
 type replacedDuringInstall struct{ returnFixture }
 
-func (f *replacedDuringInstall) add(ctx context.Context, i int) error {
+func (f *replacedDuringInstall) add(ctx context.Context, i int, partial string, wrote *bool) error {
 	if i == returnRule {
 		f.now[returnRoute] = fixtureForeign
 	}
-	return f.returnFixture.add(ctx, i)
+	return f.returnFixture.add(ctx, i, partial, wrote)
 }
 
 func TestDialerConcurrentReplacement(t *testing.T) {
@@ -192,12 +194,12 @@ func TestDialerOwnershipAndMasks(t *testing.T) {
 		t.Error("adopted changed nft rule")
 	}
 	for _, s := range []string{"ct mark set meta mark | 0x2", "ct mark set ct mark | 0x4", "meta mark & 0x4 == 4", "meta mark set 0x0", "meta mark set ct mark", "ct mark set ct mark & 0xfffffffb", "meta mark | 0x2 == 6", "ct mark ^ 0x2 == 6"} {
-		if nftMarkMask(s)&4 == 0 {
+		if netown.NFTMarkMask(s)&4 == 0 {
 			t.Errorf("missed overlapping mark in %q", s)
 		}
 	}
 	for _, s := range []string{"ct mark set ct mark | 0x2", "ct mark set ct mark & 0xfffffffd", "meta mark & 0x2 == 2"} {
-		if nftMarkMask(s)&4 != 0 {
+		if netown.NFTMarkMask(s)&4 != 0 {
 			t.Errorf("disjoint mark rejected in %q", s)
 		}
 	}
@@ -276,12 +278,12 @@ func TestDialerWithdrawsOnConflict(t *testing.T) {
 
 func TestDialerLegacyReservations(t *testing.T) {
 	for _, line := range []string{"-m mark --mark 0x2/0x2", "-j MARK --set-xmark 0x2/0x2", "-j CONNMARK --restore-mark --nfmask 0x2 --ctmask 0x2", "-j MARK --and-mark 0xfffffffd"} {
-		if legacyMarkMask(line)&4 != 0 {
+		if netown.LegacyMarkMask(line)&4 != 0 {
 			t.Errorf("disjoint rule %q", line)
 		}
 	}
 	for _, line := range []string{"-j MARK --set-xmark 4/2", "-m mark --mark 0/4", "-j CONNMARK --restore-mark --nfmask 2", "-j MARK --and-mark 0xfffffffb", "-j MARK --set-mark 1"} {
-		if legacyMarkMask(line)&4 == 0 {
+		if netown.LegacyMarkMask(line)&4 == 0 {
 			t.Errorf("missed rule %q", line)
 		}
 	}

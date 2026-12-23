@@ -10,6 +10,8 @@ import (
 	"math"
 	"time"
 
+	"github.com/djylb/sourcereturn/netown"
+
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -45,7 +47,7 @@ func (e lanEndpoint) setCommand(ctx context.Context, cmd netlink.HeaderType) err
 		flags |= netlink.Excl | netlink.Create
 		a.String(setTypeAttr, setType)
 		a.Uint8(setRevision, 1)
-		a.Uint8(setFamily, familyID(e.target.Addr().Is6()))
+		a.Uint8(setFamily, netown.FamilyID(e.target.Addr().Is6()))
 		a.Nested(setData, func(d *netlink.AttributeEncoder) error {
 			d.ByteOrder = binary.BigEndian
 			d.Uint32(setTimeout|unix.NLA_F_NET_BYTEORDER, 0)
@@ -66,7 +68,7 @@ func (e lanEndpoint) setCommand(ctx context.Context, cmd netlink.HeaderType) err
 		return err
 	}
 	msg := netlink.Message{Header: netlink.Header{Type: unix.NFNL_SUBSYS_IPSET<<8 | cmd, Flags: flags}, Data: append([]byte{0, 0, 0, 0}, data...)}
-	rows, err := exchange(ctx, unix.NETLINK_NETFILTER, msg)
+	rows, err := netown.Exchange(ctx, unix.NETLINK_NETFILTER, msg)
 	if err != nil || cmd != setHeader {
 		return err
 	}
@@ -95,8 +97,8 @@ func (e lanEndpoint) verifySet(rows []netlink.Message) error {
 			family = d.Uint8()
 		}
 	}
-	if d.Err() != nil || name != e.set || typ != setType || revision != 1 || family != familyID(e.target.Addr().Is6()) {
-		return conflict(ErrOwnerConflict, e.set)
+	if d.Err() != nil || name != e.set || typ != setType || revision != 1 || family != netown.FamilyID(e.target.Addr().Is6()) {
+		return netown.Conflict(ErrOwnerConflict, e.set)
 	}
 	return nil
 }
@@ -118,14 +120,14 @@ func (p *ipSourceObjects) xtSets(ctx context.Context, cmd netlink.HeaderType) (i
 				}
 			}
 		case err != nil:
-			result = errors.Join(result, diagnostic(e.set, err))
+			result = errors.Join(result, netown.Diagnostic(e.set, err))
 		default:
 			count++
 			if cmd == setDestroy {
 				const grace = 250 * time.Millisecond
 				release, cancel := context.WithTimeout(ctx, grace)
 				defer cancel()
-				result = errors.Join(result, bounded(release, func(ctx context.Context) error {
+				result = errors.Join(result, netown.Bounded(release, func(ctx context.Context) error {
 					const setBusy = unix.Errno(4100)
 					err := e.setCommand(ctx, setDestroy)
 					if errors.Is(err, setBusy) {
