@@ -9,8 +9,12 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -432,32 +436,99 @@ func VisitAllRules(ctx context.Context, visit func(RuleLine)) error {
 }
 
 // visitWithoutTool reads nftables through the compatible iptables, on a
-// host that has only this one.
+// host that has only this one. That tool lists the tables of iptables and
+// leaves out all others without an error, so that the kernel is asked for
+// the tables first.
 func visitWithoutTool(ctx context.Context, visit func(RuleLine), missing error) error {
-	for _, tool := range []string{"iptables-nft-save", "ip6tables-nft-save"} {
-		raw, err := Command(ctx, "", tool)
-		if errors.Is(err, ErrToolMissing) {
-			if loaded, statErr := nftablesLoaded(); statErr != nil || loaded {
-				return errors.Join(missing, statErr)
-			}
-			return nil
+	tables, err := nftablesTables(ctx)
+	if err != nil {
+		return errors.Join(missing, err)
+	}
+	for _, p := range []struct {
+		tool   string
+		family byte
+	}{{"iptables-nft-save", unix.NFPROTO_IPV4}, {"ip6tables-nft-save", unix.NFPROTO_IPV6}} {
+		names := tables[p.family]
+		delete(tables, p.family)
+		if len(names) == 0 {
+			continue
+		}
+		if slices.ContainsFunc(names, func(name string) bool { return !iptablesTable(name) }) {
+			return missing
+		}
+		raw, err := Command(ctx, "", p.tool)
+		if errors.Is(err, ErrToolMissing) || err == nil && savedInPart(raw) {
+			return missing
 		}
 		if err != nil {
 			return err
 		}
-		VisitSavedRules(raw, tool, visit)
+		VisitSavedRules(raw, p.tool, visit)
+	}
+	if len(tables) != 0 {
+		return missing
 	}
 	return nil
 }
 
-// nftablesLoaded reports whether anything on the host can use nftables.
-// The kernel loads its part with the first table.
-func nftablesLoaded() (bool, error) {
-	_, err := os.Stat("/sys/module/nf_tables")
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+// iptablesTable reports whether iptables-save knows the table.
+func iptablesTable(name string) bool {
+	switch name {
+	case "raw", "mangle", "nat", "filter", "security":
+		return true
 	}
-	return err == nil, err
+	return false
+}
+
+// savedInPart reports that iptables-save met something of nftables that it
+// cannot express. It says so in a comment of its output only.
+func savedInPart(raw string) bool {
+	for line := range strings.Lines(raw) {
+		if strings.HasPrefix(line, "# Table ") && strings.Contains(line, "incompatible") {
+			return true
+		}
+	}
+	return false
+}
+
+// nftablesTables lists the names of all nftables tables by family. A kernel
+// without nftables has none.
+func nftablesTables(ctx context.Context) (map[byte][]string, error) {
+	const (
+		headerLen     = 4 // struct nfgenmsg
+		attributeName = 1 // NFTA_TABLE_NAME
+	)
+	tables := make(map[byte][]string)
+	rows, err := Exchange(ctx, unix.NETLINK_NETFILTER, netlink.Message{
+		Header: netlink.Header{Type: unix.NFNL_SUBSYS_NFTABLES<<8 | unix.NFT_MSG_GETTABLE, Flags: netlink.Request | netlink.Dump},
+		Data:   make([]byte, headerLen),
+	})
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EPROTONOSUPPORT) {
+		return tables, nil
+	}
+	if err != nil {
+		return nil, Diagnostic("nftables tables", err)
+	}
+	for _, row := range rows {
+		if len(row.Data) < headerLen {
+			return nil, unix.EPROTO
+		}
+		d, err := netlink.NewAttributeDecoder(row.Data[headerLen:])
+		if err != nil {
+			return nil, err
+		}
+		name := ""
+		for d.Next() {
+			if d.Type() == attributeName {
+				name = d.String()
+			}
+		}
+		if err = d.Err(); err != nil {
+			return nil, err
+		}
+		tables[row.Data[0]] = append(tables[row.Data[0]], name)
+	}
+	return tables, nil
 }
 
 // VisitLegacyRules calls visit for each line of the loaded legacy tables,

@@ -37,8 +37,11 @@ type Driver[K comparable] interface {
 	Remove(ctx context.Context, key K, snapshot string) error
 	// Owns verifies every attribute of a snapshot against the plan. After
 	// a crash it alone decides whether an object without a recorded
-	// snapshot is removed. The plan should therefore put something into
-	// the object that nobody else writes, such as a token.
+	// snapshot is removed. It is asked after a failed Add too, when the
+	// object may be somebody else's. The plan should therefore put
+	// something into the object that nobody else writes, such as a token.
+	// Where an object has no room for that, Owns must be false unless Add
+	// of this very driver value succeeded.
 	Owns(key K, snapshot string) bool
 	// Remains reports whether current, which differs from the recorded
 	// snapshot, is certainly what is left of the owner's object: a part

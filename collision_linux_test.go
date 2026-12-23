@@ -5,6 +5,9 @@ package sourcereturn
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -65,6 +68,51 @@ func testCollision(t *testing.T) {
 	}
 	testAnnounced(ctx, t)
 	testInventory(ctx, t, run)
+	testCompatibleOnly(ctx, t, run)
+}
+
+// testCompatibleOnly reads the rules on a host without nft. The compatible
+// iptables is silent about tables of others, and so must not be trusted.
+func testCompatibleOnly(ctx context.Context, t *testing.T, run func(string, ...string) string) {
+	t.Helper()
+	tools := t.TempDir()
+	for _, name := range []string{"iptables-nft-save", "ip6tables-nft-save", "iptables-legacy-save", "ip6tables-legacy-save"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Symlink(path, filepath.Join(tools, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() (string, error) {
+		t.Helper()
+		all := os.Getenv("PATH")
+		if err := os.Setenv("PATH", tools); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Setenv("PATH", all) }()
+		var text strings.Builder
+		err := netown.VisitAllRules(ctx, func(l netown.RuleLine) { text.WriteString(l.Text) })
+		return text.String(), err
+	}
+	refused := func(what string) {
+		t.Helper()
+		if _, err := read(); !errors.Is(err, ErrToolMissing) {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	refused("table of another family")
+	run("nft", "flush", "ruleset")
+	run("iptables-nft", "-t", xtMangle, "-A", xtOut, "-j", "MARK", "--or-mark", "0x800")
+	if text, err := read(); err != nil || !strings.Contains(text, "0x800") {
+		t.Fatal("rules of iptables alone", text, err)
+	}
+	run("nft", "add", "table", "ip", "foreign")
+	refused("table with another name")
+	run("nft", "delete", "table", "ip", "foreign")
+	run("nft", "add", ruleKind, "ip", xtMangle, xtOut, "ct", "state", "new", "accept")
+	refused("table with a foreign rule")
 }
 
 // testAnnounced checks that nobody else gets the numbers while the
