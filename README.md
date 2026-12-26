@@ -32,11 +32,15 @@ Open one dialer when the service starts:
 
 ```go
 func open(ctx context.Context, stateDir string, backend netip.AddrPort) (*sourcereturn.Dialer, error) {
-	return sourcereturn.Open(ctx, sourcereturn.Config{
+	d, err := sourcereturn.Open(ctx, sourcereturn.Config{
 		StateDir:     stateDir, // private and persistent
 		DedicatedTCP: []netip.AddrPort{backend},
 		AllowSource:  func(a netip.Addr) bool { return a.IsGlobalUnicast() && !a.IsPrivate() },
 	})
+	if err != nil {
+		return nil, fmt.Errorf("prepare transparent dialing: %w", err)
+	}
+	return d, nil
 }
 ```
 
@@ -46,16 +50,18 @@ Then dial for each visitor, after you have authenticated them:
 func forward(ctx context.Context, d *sourcereturn.Dialer, visitor net.Conn, backend netip.AddrPort) error {
 	from, err := netip.ParseAddrPort(visitor.RemoteAddr().String())
 	if err != nil {
-		return err
+		return fmt.Errorf("address of the visitor: %w", err)
 	}
 	c, err := d.DialContext(ctx, from.Addr().Unmap(), backend)
 	if err != nil {
-		return err
+		return fmt.Errorf("dial %s as %s: %w", backend, from.Addr(), err)
 	}
 	defer func() { _ = c.Close() }()
 	go func() { _, _ = io.Copy(c, visitor) }()
-	_, err = io.Copy(visitor, c)
-	return err
+	if _, err = io.Copy(visitor, c); err != nil {
+		return fmt.Errorf("answer the visitor: %w", err)
+	}
+	return nil
 }
 ```
 
