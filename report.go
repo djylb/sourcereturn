@@ -36,21 +36,39 @@ type CheckError = netown.CheckError
 
 // Diagnostic codes identify the failed check independently of tool output.
 const (
-	ErrPortInUse        ReasonError = "visitor_port_in_use"
-	ErrStrictRPF        ReasonError = "strict_rp_filter"
-	ErrNoRoute          ReasonError = "no_route"
-	ErrNotLocal         ReasonError = "target_not_local"
-	ErrTargetConflict   ReasonError = "target_conflict"
-	ErrCleanupRequired  ReasonError = "cleanup_required"
-	ErrToolMissing                  = netown.ErrToolMissing
-	ErrPermissionDenied             = netown.ErrPermissionDenied
-	ErrMarkInUse                    = netown.ErrMarkInUse
-	ErrTableInUse                   = netown.ErrTableInUse
-	ErrPriorityInUse                = netown.ErrPriorityInUse
-	ErrReloadLimit                  = netown.ErrReloadLimit
-	ErrOwnerConflict                = netown.ErrOwnerConflict
-	ErrTemporary                    = netown.ErrTemporary
-	ErrCheckFailed                  = netown.ErrCheckFailed
+	// ErrPortInUse means the exact address and port of the visitor are bound.
+	ErrPortInUse ReasonError = "visitor_port_in_use"
+	// ErrStrictRPF means strict IPv4 reverse path filtering on loopback.
+	ErrStrictRPF ReasonError = "strict_rp_filter"
+	// ErrNoRoute means there is no ordinary unicast route back to the client,
+	// or the installed marked route does not work.
+	ErrNoRoute ReasonError = "no_route"
+	// ErrNotLocal means a dedicated endpoint has no address of this namespace.
+	ErrNotLocal ReasonError = "target_not_local"
+	// ErrTargetConflict means an endpoint overlaps with a destination
+	// translation, with an address of this host or with another LAN.
+	ErrTargetConflict ReasonError = "target_conflict"
+	// ErrCleanupRequired means recorded state has to be recovered first.
+	ErrCleanupRequired ReasonError = "cleanup_required"
+	// ErrToolMissing means a firewall tool is not installed in a trusted path.
+	ErrToolMissing = netown.ErrToolMissing
+	// ErrPermissionDenied means the process lacks a capability.
+	ErrPermissionDenied = netown.ErrPermissionDenied
+	// ErrMarkInUse, ErrTableInUse and ErrPriorityInUse name a number that
+	// something else uses or reserves.
+	ErrMarkInUse     = netown.ErrMarkInUse
+	ErrTableInUse    = netown.ErrTableInUse
+	ErrPriorityInUse = netown.ErrPriorityInUse
+	// ErrReloadLimit means another program keeps removing the rules.
+	ErrReloadLimit = netown.ErrReloadLimit
+	// ErrOwnerConflict means another dialer runs, or a table with the name of
+	// ours belongs to somebody else.
+	ErrOwnerConflict = netown.ErrOwnerConflict
+	// ErrTemporary means a pause or a full LAN set: try again later. See
+	// Dialer.PauseErr for the cause.
+	ErrTemporary = netown.ErrTemporary
+	// ErrCheckFailed means the host could not be inspected.
+	ErrCheckFailed = netown.ErrCheckFailed
 )
 
 // CleanupStatus describes the last recorded owner. Pending includes live
@@ -90,6 +108,10 @@ type Report struct {
 // Preview checks the current namespace without claiming or changing it.
 // Supply authorized client addresses to check ordinary reply routes.
 // DialContext and DialUDP verify marked routes after installation.
+//
+// It returns a report even if a check fails. Shared holds what stops
+// everything, Families what stops one IP version or endpoint. Its choice of
+// resources is a proposal: only Open takes the locks and checks again.
 func Preview(ctx context.Context, cfg Config, sources ...netip.Addr) (Report, error) {
 	return preview(ctx, cfg, sources)
 }

@@ -8,6 +8,52 @@
 // journal state, ErrConflict for ownership conflicts, ErrDenied for failed
 // admission checks, ErrTemporary during an admission pause and net.ErrClosed
 // for a closed dialer.
+//
+// # Where it runs
+//
+// For a local backend the dialer and the listener share one network
+// namespace; a shared bridge or a published container port is not enough.
+// For a backend on the LAN the dialer runs on the gateway through which the
+// backend reaches the client, and both directions have to pass it. A
+// connection has one address family from client to backend.
+//
+// Authenticate the client and authorize the backend before dialing. Open one
+// [Dialer] for the lifetime of the service, share it, and never share a
+// backend connection between clients. Keep all threads of the process in the
+// namespace of the dialer.
+//
+// # What it changes on the host
+//
+// [Open] reserves a routing table, a rule priority and one or two mark bits,
+// and installs policy rules and packet filter rules. It records them in a
+// journal first, so that the next Open or [Recover] can remove what a crash
+// left. While it runs it reads them back and repairs them after a firewall
+// reload; more than five repairs in a minute stop it with [ErrReloadLimit].
+// During such a gap packets can be lost or take another path. It leaves
+// global sysctls alone.
+//
+// # Late packets
+//
+// After a LAN flow closes, its addresses and ports stay reserved, for 120
+// seconds with UDP and 180 seconds with TCP, and a direct connection with
+// the same ones can be dropped. [Dialer.Close] removes the LAN rules at
+// once: a UDP reply that arrives later can leave the gateway with the
+// private address of the device. Use a separate network where that is not
+// acceptable. Late replies of local UDP services are held back by a packet
+// filter table that outlives the dialer, see [RemoveUDPGuard]. Two
+// connections with the same addresses, ports and protocol cannot be told
+// apart, so keep each unique across proxying, forwarding and address
+// translation.
+//
+// # Requirements
+//
+// The process needs CAP_NET_ADMIN and the kernel policy routing, transparent
+// sockets, connection tracking and NAT. Dedicated local endpoints need the
+// nft tool, and for UDP its fib expression. LAN endpoints use nft with
+// transparent proxy, socket matching and sets with timeouts, or else the
+// active legacy tools with ip sets. IPv4 to local backends does not work
+// with strict reverse path filtering on loopback ([ErrStrictRPF]); if the
+// host rejects routes from a loopback address, choose another local one.
 package sourcereturn
 
 import (
@@ -60,6 +106,9 @@ var ErrDenied = errors.New("sourcereturn: dial denied")
 // Forwarded identifies concrete endpoints on one directly attached network.
 // Interface is the routing interface, such as the bridge master. Leave the
 // entire value empty for local services alone.
+//
+// An endpoint may also serve ordinary traffic and port forwards. It has to
+// answer from exactly the address and port that was dialed.
 type Forwarded struct {
 	Interface string
 	TCP, UDP  []netip.AddrPort
@@ -72,13 +121,21 @@ type Config struct {
 	// Forwarded endpoints share the dialer but require no dedicated port.
 	Forwarded []Forwarded
 	// DedicatedTCP lists the local addresses and ports for DialContext.
+	// Nothing else may use them, not even connections that a gateway
+	// translates.
 	DedicatedTCP []netip.AddrPort
-	// DedicatedUDP reserves each listed port on all local addresses of
-	// its family. Open installs the late-reply guard automatically.
+	// DedicatedUDP reserves each listed port on all local addresses of its
+	// family. Open installs the late-reply guard automatically. Keep other
+	// services, port forwards and outgoing connections off these ports, also
+	// those the system picks by itself. A listener on a wildcard address
+	// works.
 	DedicatedUDP []netip.AddrPort
-	StateDir     string
-	// AllowSource authorizes a native client source address. Open requires an explicit policy.
-	// It can run concurrently for different dials.
+	// StateDir holds the journal and a lock file. Use a private absolute
+	// directory on persistent storage, the same at every start.
+	StateDir string
+	// AllowSource authorizes a native client source address. Open requires
+	// an explicit policy. It can run concurrently for different dials.
+	// Refuse local, trusted and on-link addresses here.
 	AllowSource func(netip.Addr) bool
 	// InterfaceAddrs enumerates all assigned addresses, or returns an error if
 	// enumeration is incomplete. Nil selects the operating system.
@@ -86,11 +143,14 @@ type Config struct {
 	// CheckInterval controls runtime readback. Zero selects one second.
 	// The monitor checks at least once a minute. LAN leases renew independently.
 	CheckInterval time.Duration
-	// Reserved excludes resources even when explicitly requested.
+	// Reserved excludes resources even when explicitly requested. Add up the
+	// mark bits that other programs read or write, as values (bit number two
+	// is 4), if they set them only at run time.
 	Reserved Reservations
-	// Zero selects each resource automatically.
-	// Table is a private, unoccupied routing table in this namespace:
-	// 1 to 4294967295 excluding the reserved tables 252 to 255.
+	// Zero selects each resource automatically. Table is a private,
+	// unoccupied routing table in this namespace: 1 to 4294967295 excluding
+	// the reserved tables 252 to 255. The choice is kept in the journal and
+	// used again at the next start; see Dialer.Resources.
 	Table uint32
 	// Priority is an unoccupied policy rule priority that precedes the main
 	// routing table: 1 to 32765.
@@ -275,6 +335,10 @@ func (s *Dialer) Done() <-chan struct{} { return s.done }
 
 // PauseErr reports a temporary admission pause and its cause. It returns
 // nil after recovery or shutdown. Use Err for a terminal failure.
+//
+// Existing connections go on during a pause, but a pause of many minutes can
+// end the protection of LAN flows, whose entries in the kernel expire after
+// ten minutes without renewal.
 func (s *Dialer) PauseErr() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

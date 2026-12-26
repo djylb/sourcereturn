@@ -37,6 +37,11 @@ const (
 	clientIPv6     = "2001:db8::2"
 )
 
+// SOURCERETURN_NETNS=1 enables these tests, as root and in network namespaces of
+// their own. They need ip, conntrack, nft, both variants of the iptables tools,
+// ss, unshare, nsenter and nstat, and descriptors for 2048 flows.
+// SOURCERETURN_BENCH=1 with -v also compares plain and transparent UDP.
+//
 // The parent only launches unshare. Check its namespace inode again inside
 // the child before allowing any route, firewall, or sysctl operation.
 func TestNetworkNamespace(t *testing.T) {

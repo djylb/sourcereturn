@@ -52,6 +52,10 @@ func (c *proofConn) Read(b []byte) (int, error) {
 // A response timeout after a write or an explicit ErrNoReply from Exchange
 // fences only this protocol and endpoint until a successful
 // check. It never replays an application request or changes existing flows.
+//
+// An open socket or a route proves nothing about the way back, so run it
+// before sending real data to a new LAN endpoint and from time to time. It
+// works for LAN endpoints only.
 func (s *Dialer) CheckReturn(ctx context.Context, p Probe) error {
 	end, ok := ctx.Deadline()
 	if !ok || p.Exchange == nil || p.Protocol != tcpProtocol && p.Protocol != udpProtocol {

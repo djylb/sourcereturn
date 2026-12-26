@@ -19,6 +19,13 @@ type Targets struct {
 // that lose authorization, keeping the original reservations until Close.
 // After validation, withdrawals take effect even if additions fail. A newer
 // update can supersede unpublished additions and cause context.Canceled.
+//
+// Unchanged connections continue. After a failure call it again with the
+// complete list. A dialer opened for local endpoints or for LAN endpoints
+// only cannot take the other kind later, and an endpoint cannot move to
+// another LAN interface ([ErrTargetConflict]): close and open a new dialer.
+// Removed TCP and LAN endpoints stay reserved until Close; keep removed UDP
+// ports dedicated as well, since the guard covers them for late replies.
 func (s *Dialer) SetTargets(ctx context.Context, targets Targets) error {
 	return s.updateTargets(ctx, targets, false)
 }

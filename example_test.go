@@ -1,38 +1,66 @@
+//nolint:wrapcheck,contextcheck // Plain errors keep the examples short, and Close has no context.
 package sourcereturn_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/djylb/sourcereturn"
 )
 
-func ExampleOpen() {
-	// Supply the authenticated client and the administrator's local reservation.
-	connect := func(r sourcereturn.Config, client netip.Addr, target netip.AddrPort) error {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		d, err := sourcereturn.Open(ctx, r)
+// open runs once, when the service starts.
+func open(ctx context.Context, stateDir string, backend netip.AddrPort) (*sourcereturn.Dialer, error) {
+	return sourcereturn.Open(ctx, sourcereturn.Config{
+		StateDir:     stateDir, // private and persistent
+		DedicatedTCP: []netip.AddrPort{backend},
+		AllowSource:  func(a netip.Addr) bool { return a.IsGlobalUnicast() && !a.IsPrivate() },
+	})
+}
+
+// forward runs for each visitor, after its authentication.
+func forward(ctx context.Context, d *sourcereturn.Dialer, visitor net.Conn, backend netip.AddrPort) error {
+	from, err := netip.ParseAddrPort(visitor.RemoteAddr().String())
+	if err != nil {
+		return err
+	}
+	c, err := d.DialContext(ctx, from.Addr().Unmap(), backend)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	go func() { _, _ = io.Copy(c, visitor) }()
+	_, err = io.Copy(visitor, c)
+	return err
+}
+
+func Example() {
+	serve := func(ctx context.Context, visitors net.Listener, stateDir string, backend netip.AddrPort) error {
+		d, err := open(ctx, stateDir, backend)
 		if err != nil {
 			return err
 		}
-
-		c, err := d.DialContext(ctx, client, target)
-		if err != nil {
-			return errors.Join(err, d.Close())
+		for {
+			visitor, err := visitors.Accept()
+			if err != nil {
+				return errors.Join(err, d.Close())
+			}
+			go func() {
+				defer func() { _ = visitor.Close() }()
+				if err := forward(ctx, d, visitor, backend); err != nil {
+					fmt.Println(err)
+				}
+			}()
 		}
-		// Exchange application data over c.
-		return errors.Join(c.Close(), d.Close())
 	}
-	// An empty reservation fails before any host setup.
-	err := connect(sourcereturn.Config{}, netip.Addr{}, netip.AddrPort{})
-	fmt.Println(err != nil)
+	// An invalid configuration fails before any change to the host.
+	err := serve(context.Background(), nil, "", netip.AddrPort{})
+	fmt.Println(errors.Is(err, sourcereturn.ErrInvalid))
 	// Output: true
 }
 
