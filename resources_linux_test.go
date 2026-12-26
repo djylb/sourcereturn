@@ -62,6 +62,9 @@ func TestDiagnosticReasons(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := netown.Diagnostic("probe", fs.ErrClosed); !errors.Is(err, fs.ErrClosed) || !errors.Is(err, ErrCheckFailed) {
+		t.Fatal(err)
+	}
 	c := systemConfig(filepath.Join(t.TempDir(), "absent"))
 	t.Setenv("PATH", t.TempDir())
 	c.InterfaceAddrs = func() ([]netip.Addr, error) { return nil, nil }
