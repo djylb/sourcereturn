@@ -64,9 +64,10 @@ func Example() {
 			}()
 		}
 	}
-	// An invalid configuration fails before any change to the host.
+	// An invalid configuration fails before any change to the host. Systems other
+	// than Linux refuse every configuration.
 	err := serve(nil, "", netip.AddrPort{})
-	fmt.Println(errors.Is(err, sourcereturn.ErrInvalid))
+	fmt.Println(errors.Is(err, sourcereturn.ErrInvalid) || errors.Is(err, errors.ErrUnsupported))
 	// Output: true
 }
 
