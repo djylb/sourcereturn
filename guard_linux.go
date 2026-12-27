@@ -214,7 +214,11 @@ func (h *linuxSourceHost) ensureGuard(ctx context.Context) (bool, error) {
 
 func (h *linuxSourceHost) removeGuard(ctx context.Context) error {
 	var now sourceInspection
-	if err := (&ipSourceObjects{}).inspectNFT(ctx, &now); err != nil {
+	err := (&ipSourceObjects{}).inspectNFT(ctx, &now)
+	if h.state.Guard.Token == "" && errors.Is(err, ErrToolMissing) {
+		return nil // An iptables host never had a guard.
+	}
+	if err != nil {
 		return err
 	}
 	if h.state.Guard.Token == "" {
@@ -223,6 +227,6 @@ func (h *linuxSourceHost) removeGuard(ctx context.Context) error {
 		}
 		return nil
 	}
-	_, err := h.updateNFT(ctx, now, &udpChange{})
+	_, err = h.updateNFT(ctx, now, &udpChange{})
 	return err
 }

@@ -263,3 +263,10 @@ func checkAdoptedGuard(ctx context.Context, t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 }
+
+func TestRemoveUDPGuardWithoutNFT(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if err := RemoveUDPGuard(t.Context(), t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+}
