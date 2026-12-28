@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -142,4 +143,21 @@ func TestAutomaticResources(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestProbeCancelInterruptsRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c, peer := net.Pipe()
+		defer func() { _ = peer.Close() }()
+		p := Probe{Exchange: func(_ context.Context, conn net.Conn) error {
+			cancel()
+			_, err := conn.Read(make([]byte, 1))
+			return err
+		}}
+		if err := p.exchange(ctx, c, time.Now().Add(time.Hour)); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	})
 }

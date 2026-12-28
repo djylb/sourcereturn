@@ -200,9 +200,11 @@ func markConstants(line string, reserve func(uint32) uint32) uint32 {
 	return used
 }
 
-// MarkError reports the user of a mark bit, given as a value.
-func (u *Inventory) MarkError(bit uint32) error {
-	if bit != 0 {
+// MarkError reports the first conflict among the requested mark bits.
+func (u *Inventory) MarkError(mask uint32) error {
+	for mask != 0 {
+		bit := mask & -mask
+		mask &^= bit
 		if who := u.Marks[bits.TrailingZeros32(bit)]; who != "" {
 			return Conflict(ErrMarkInUse, fmt.Sprintf("mark %#x: %s", bit, who))
 		}
@@ -210,8 +212,8 @@ func (u *Inventory) MarkError(bit uint32) error {
 	return nil
 }
 
-// SelectMark returns a mark with one free bit. An explicit bit is only
-// checked. The last choice is preferred while it is free.
+// SelectMark checks every bit of an explicit mask, otherwise reuses the
+// last mask if free or selects one free bit.
 func (u *Inventory) SelectMark(explicit, last uint32) (uint32, error) {
 	if explicit != 0 {
 		return explicit, u.MarkError(explicit)
@@ -259,14 +261,19 @@ func (u *Inventory) SelectTable(explicit, last uint32) (uint32, error) {
 	return u.SelectTables(1, last)
 }
 
-// SelectTables returns the first of count consecutive free tables.
+// SelectTables returns the first of count consecutive free tables, or zero
+// for an empty request.
 func (u *Inventory) SelectTables(count, last uint32) (uint32, error) {
-	if last != 0 && !ReservedTable(last) && last <= math.MaxUint32-count+1 {
+	if count == 0 {
+		return 0, nil
+	}
+	end := uint64(last) + uint64(count) - 1
+	if last != 0 && end <= math.MaxUint32 && (end < firstReservedTable || last > lastReservedTable) {
 		if _, taken := firstUsed(u.Tables, last, count); !taken {
 			return last, nil
 		}
 	}
-	for start := uint32(firstTable); start <= math.MaxUint32-count; {
+	for start := uint32(firstTable); start != 0 && start <= math.MaxUint32-count+1; {
 		id, taken := firstUsed(u.Tables, start, count)
 		if !taken {
 			return start, nil
@@ -303,8 +310,11 @@ func (u *Inventory) SelectPriority(explicit, last uint32) (uint32, error) {
 
 // SelectPriorities returns the first of count consecutive free priorities
 // that come after as many existing rules as possible, yet before the
-// rule with the priority limit.
+// rule with the priority limit. An empty request returns zero.
 func (u *Inventory) SelectPriorities(count, limit, last uint32) (uint32, error) {
+	if count == 0 {
+		return 0, nil
+	}
 	if last != 0 && last < limit && limit-last >= count {
 		if _, taken := firstUsed(u.Priorities, last, count); !taken {
 			return last, nil

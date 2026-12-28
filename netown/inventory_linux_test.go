@@ -10,6 +10,9 @@ import (
 
 func TestSelectMark(t *testing.T) {
 	u := NewInventory(Reservations{MarkMask: 1 << 29})
+	if _, err := u.SelectMark(1|1<<29, 0); !errors.Is(err, ErrMarkInUse) {
+		t.Fatal(err)
+	}
 	for _, want := range []uint32{1 << 26, 1 << 31, 1, 2} {
 		got, err := u.SelectMark(0, 0)
 		if err != nil || got != want {
@@ -35,6 +38,7 @@ func TestSelectMark(t *testing.T) {
 func TestSelectTables(t *testing.T) {
 	u := NewInventory(Reservations{Tables: []uint32{29100, 29105, 40000}})
 	for _, tt := range []struct{ count, last, want uint32 }{
+		{0, 50000, 0},
 		{1, 0, 29101},
 		{4, 0, 29101},
 		{5, 0, 29106},
@@ -42,6 +46,9 @@ func TestSelectTables(t *testing.T) {
 		{4, 50000, 50000},
 		{4, 39998, 29101},
 		{2, 1<<32 - 1, 29101},
+		{2, 251, 29101},
+		{10, 250, 29106},
+		{2, 250, 250},
 		{1, 1<<32 - 1, 1<<32 - 1},
 	} {
 		if got, err := u.SelectTables(tt.count, tt.last); err != nil || got != tt.want {
@@ -56,6 +63,7 @@ func TestSelectTables(t *testing.T) {
 func TestSelectPriorities(t *testing.T) {
 	u := NewInventory(Reservations{Priorities: []uint32{100, 9000, 32760}})
 	for _, tt := range []struct{ count, limit, last, want uint32 }{
+		{0, MainPriority, 10, 0},
 		{1, MainPriority, 0, 32765},
 		{5, MainPriority, 0, 32761},
 		{16, MainPriority, 0, 32744}, // no gap after the last rule

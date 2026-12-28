@@ -100,7 +100,13 @@ func (p Probe) exchange(ctx context.Context, c net.Conn, end time.Time) error {
 		return errors.Join(err, c.Close())
 	}
 	proof := &proofConn{Conn: c}
+	// Interrupt blocked I/O on early cancellation. A deadline expiry
+	// after sending remains evidence of a missing reply.
+	stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Unix(0, 0)) })
 	err := p.Exchange(ctx, proof)
+	if !stop() && errors.Is(ctx.Err(), context.Canceled) {
+		return errors.Join(ctx.Err(), c.Close())
+	}
 	if closeErr := c.Close(); closeErr != nil {
 		return errors.Join(closeErr, err)
 	}

@@ -30,8 +30,8 @@ func (s *Dialer) SetTargets(ctx context.Context, targets Targets) error {
 	return s.updateTargets(ctx, targets, false)
 }
 
-// SetUDP updates only the local UDP list for existing callers.
-// New applications can replace all lists together with SetTargets.
+// SetUDP replaces the local UDP list while retaining local TCP and LAN targets.
+// Use SetTargets to change all three lists together.
 func (s *Dialer) SetUDP(ctx context.Context, targets []netip.AddrPort) error {
 	return s.updateTargets(ctx, Targets{DedicatedUDP: targets}, true)
 }
