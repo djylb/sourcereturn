@@ -54,10 +54,11 @@ const (
 	ErrToolMissing = netown.ErrToolMissing
 	// ErrPermissionDenied means the process lacks a capability.
 	ErrPermissionDenied = netown.ErrPermissionDenied
-	// ErrMarkInUse, ErrTableInUse and ErrPriorityInUse name a number that
-	// something else uses or reserves.
-	ErrMarkInUse     = netown.ErrMarkInUse
-	ErrTableInUse    = netown.ErrTableInUse
+	// ErrMarkInUse means something else uses or reserves the packet mark.
+	ErrMarkInUse = netown.ErrMarkInUse
+	// ErrTableInUse means something else uses or reserves the routing table.
+	ErrTableInUse = netown.ErrTableInUse
+	// ErrPriorityInUse means something else uses or reserves the rule priority.
 	ErrPriorityInUse = netown.ErrPriorityInUse
 	// ErrReloadLimit means another program keeps removing the rules.
 	ErrReloadLimit = netown.ErrReloadLimit
