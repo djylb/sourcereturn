@@ -6,12 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"syscall"
 )
 
-func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target netip.AddrPort, lan string) (net.Conn, error) {
+func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target netip.AddrPort, lan string, bound func(netip.AddrPort) error) (net.Conn, error) {
 	resources := h.routing
 
 	if err := checkPath(ctx, source, target, tcpProtocol, resources, lan); err != nil {
@@ -21,12 +22,46 @@ func (h *linuxSourceHost) dial(ctx context.Context, source netip.Addr, target ne
 	if source.Is6() {
 		network = "tcp6"
 	}
-	d := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(source, 0)), Control: func(_, _ string, raw syscall.RawConn) error {
+	d := net.Dialer{Control: func(_, _ string, raw syscall.RawConn) error {
+		var local netip.AddrPort
 		var sockErr error
-		err := raw.Control(func(fd uintptr) { sockErr = configureSocket(int(fd), source.Is6(), resources.socketMark(lan), lan) })
-		return errors.Join(err, sockErr)
+		err := raw.Control(func(fd uintptr) {
+			if sockErr = configureSocket(int(fd), source.Is6(), resources.socketMark(lan), lan); sockErr == nil {
+				local, sockErr = bindSource(int(fd), source)
+			}
+		})
+		if err = errors.Join(err, sockErr); err != nil || bound == nil {
+			return err
+		}
+		return bound(local)
 	}}
 	return d.DialContext(ctx, network, target.String())
+}
+
+// bindSource binds before the dialer connects, so that the tuple is known
+// before the first packet.
+func bindSource(fd int, source netip.Addr) (netip.AddrPort, error) {
+	var local syscall.Sockaddr
+	if source.Is4() {
+		local = &syscall.SockaddrInet4{Addr: source.As4()}
+	} else {
+		local = &syscall.SockaddrInet6{Addr: source.As16()}
+	}
+	if err := syscall.Bind(fd, local); err != nil {
+		return netip.AddrPort{}, fmt.Errorf("transparent TCP bind: %w", err)
+	}
+	local, err := syscall.Getsockname(fd)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	port := 0
+	switch a := local.(type) {
+	case *syscall.SockaddrInet4:
+		port = a.Port
+	case *syscall.SockaddrInet6:
+		port = a.Port
+	}
+	return netip.AddrPortFrom(source, uint16(port&math.MaxUint16)), nil
 }
 
 // IPV6_TRANSPARENT (Linux UAPI) is missing from the frozen syscall package.

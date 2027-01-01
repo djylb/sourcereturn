@@ -33,6 +33,7 @@ type ipSourceObjects struct {
 	members  *lanMembers
 	cfg      Config
 	token    string
+	direct   bool // without the transparent proxy expression
 }
 
 func (p *ipSourceObjects) acknowledge() {
@@ -255,6 +256,22 @@ func (p *ipSourceObjects) ownsNFT(snapshot string) bool {
 	if !netown.NFTHandles(snapshot) {
 		return false
 	}
+	if p.matches(snapshot) {
+		return true
+	}
+	plain := *p
+	plain.direct = true
+	return p.assigns() && plain.matches(snapshot)
+}
+
+// signed recognizes an own table whose rules another version planned.
+func (p *ipSourceObjects) signed(snapshot string) bool {
+	head, rest, _ := strings.Cut(snapshot, "\n")
+	comment, _, _ := strings.Cut(rest, "\n")
+	return p.cfg.Firewall == "" && netown.NFTHandles(snapshot) && strings.HasPrefix(head, "table inet "+p.name()+" {") && strings.TrimSpace(comment) == fmt.Sprintf("comment %q", p.token)
+}
+
+func (p *ipSourceObjects) matches(snapshot string) bool {
 	var want strings.Builder
 	fmt.Fprintf(&want, "table inet %s {\ncomment %q\n", p.name(), p.token)
 	p.sets(func(set, body string) { fmt.Fprintf(&want, "set %s { %s }\n", set, strings.ReplaceAll(body, ";", "")) })

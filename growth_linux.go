@@ -5,10 +5,10 @@ package sourcereturn
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"net/netip"
 	"slices"
-	"strings"
 
 	"github.com/djylb/sourcereturn/netown"
 )
@@ -136,10 +136,36 @@ func (p *ipSourceObjects) replaceFirewall(ctx context.Context, snapshot string) 
 	if err != nil {
 		return err
 	}
-	var batch strings.Builder
-	batch.WriteString(remove)
-	batch.WriteString(p.nftScript())
-	return p.applyTable(ctx, &batch)
+	return p.applyTable(ctx, remove)
+}
+
+// misses reports that a transparent proxy takes datagrams since the table
+// was written by a kernel without the expression that returns them.
+func (h *linuxSourceHost) misses(now sourceInspection) bool {
+	current := now.objects[returnNFT]
+	p := h.plan()
+	return !h.refused && now.used != nil && now.used.proxied != "" && now.conflict == nil && p.cfg.Firewall == "" &&
+		p.assigns() && current != "" && current == h.state.Owned[returnNFT] && !p.matches(current)
+}
+
+func (h *linuxSourceHost) assign(ctx context.Context, now sourceInspection) error {
+	j := h.state
+	j.Pending = returnNFT + 1
+	if err := h.save(j); err != nil {
+		return err
+	}
+	h.setState(j)
+	p := h.plan()
+	if err := p.replaceFirewall(ctx, now.objects[returnNFT]); err != nil {
+		return netown.MutationError(err)
+	}
+	if err := h.finishGrowth(ctx); err != nil {
+		return err
+	}
+	if h.refused = !h.plan().matches(h.state.Owned[returnNFT]); h.refused {
+		slog.Warn("a transparent proxy takes UDP answers of LAN devices, and the kernel has no nftables tproxy expression", "rule", now.used.proxied)
+	}
+	return nil
 }
 
 func (h *linuxSourceHost) finishGrowth(ctx context.Context) error {

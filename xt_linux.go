@@ -26,7 +26,7 @@ const (
 	xtPost        = "POSTROUTING"
 	xtForward     = "FORWARD"
 	skipDNAT      = "-m conntrack --ctstate DNAT -j RETURN"
-	restoreSocket = "-m socket --transparent --restore-skmark "
+	restoreSocket = "-m socket --transparent --restore-skmark " // for ICMP errors, which a set cannot match
 )
 
 func xtTool(suffix string, v6 bool) string {
@@ -127,12 +127,7 @@ func (p *ipSourceObjects) xtPlan(v6 bool) []xtChain {
 		}
 		match := e.xtMatch(step.incoming())
 		member := "-m set --match-set " + e.set
-		if step.incoming() && e.protocol == udpProtocol {
-			match += member + " dst,dst "
-		}
 		switch step {
-		case guardLate:
-			chains[0].rules = append(chains[0].rules, match+restoreSocket+accept, match+"-j DROP")
 		case guardReverse:
 			chains[2].rules = append(chains[2].rules, match+member+" src,src -j DROP")
 		case protectInput:
@@ -140,10 +135,9 @@ func (p *ipSourceObjects) xtPlan(v6 bool) []xtChain {
 		case protectOutput:
 			chains[4].rules = append(chains[4].rules, match+accept)
 		case restoreInput:
-			// Datagrams terminated in the early socket guard at this hook.
-			if e.protocol == tcpProtocol {
-				chains[0].rules = append(chains[0].rules, match+restoreSocket+accept, match+member+" dst,dst -m socket --transparent -j MARK --set-xmark "+tag+"/0xffffffff", match+member+" dst,dst "+accept)
-			}
+			// The verdict ends the table, before a transparent proxy in it.
+			match += member + " dst,dst "
+			chains[0].rules = append(chains[0].rules, match+"-j MARK --set-xmark "+tag+"/0xffffffff", match+accept)
 		case restoreOutput:
 			chains[1].rules = append(chains[1].rules, match+accept)
 		case protectSource:

@@ -53,7 +53,7 @@ func TestNetworkNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getenv("SOURCERETURN_PARENT_NS") == "" {
-		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, reviewSuite, updatesSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft", forgetSuite, addressSuite, collisionSuite} {
+		for _, suite := range []string{"tcp", "udp", guardSuite, lanSuite, bareSuite, churnSuite, reviewSuite, updatesSuite, mappedSuite, reloadSuite, "xt-legacy", "xt-nft", forgetSuite, addressSuite, collisionSuite} {
 			t.Run(suite, func(t *testing.T) { runIsolated(t, ns, suite) })
 		}
 		return
@@ -99,6 +99,10 @@ func runSuite(t *testing.T, ns, suite string) {
 		testReload(t)
 	case suite == updatesSuite:
 		testTargetUpdates(t)
+	case suite == bareSuite:
+		testLimitedKernel(t, ns)
+	case suite == churnSuite:
+		testChurn(t)
 	case suite == reviewSuite:
 		testLANReview(t, ns)
 	default:
@@ -226,7 +230,7 @@ func testConnections(ctx context.Context, t *testing.T, cfg Config, pid string, 
 	}
 
 	checkClose(t, d, nil)
-	for _, family := range []string{"ipv4", "ipv6"} {
+	for _, family := range []string{ipv4Name, ipv6Name} {
 		if out := run("conntrack", "-L", "-f", family, "-p", "tcp", "--dport", "8080", "--mark", "16/20"); !strings.Contains(out, "dport=8080") {
 			t.Fatalf("%s: unrelated mark lost: %s", family, out)
 		}

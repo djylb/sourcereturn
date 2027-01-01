@@ -45,13 +45,19 @@
 // apart, so keep each unique across proxying, forwarding and address
 // translation.
 //
+// The packet filter recognizes a LAN flow by its complete addresses, ports
+// and protocol, from before its first packet on. The entries have no fixed
+// limit. When the kernel has no memory for another one, that connection fails
+// with the reason and the others go on. An entry that a crash leaves behind
+// expires within ten minutes, and the next Open removes it.
+//
 // # Requirements
 //
 // The process needs CAP_NET_ADMIN and the kernel policy routing, transparent
 // sockets, connection tracking and NAT. Dedicated local endpoints need the
 // nft tool, and for UDP its fib expression. LAN endpoints use nft with
-// transparent proxy, socket matching and sets with timeouts, or else the
-// active legacy tools with ip sets. IPv4 to local backends does not work
+// sets with timeouts, or else the active legacy tools with ip sets and
+// socket matching. IPv4 to local backends does not work
 // with strict reverse path filtering on loopback ([ErrStrictRPF]); if the
 // host rejects routes from a loopback address, choose another local one.
 package sourcereturn
@@ -263,7 +269,7 @@ type sourceHost interface {
 	// inspectLive restores missing owned objects and rejects foreign conflicts.
 	inspectLive(ctx context.Context, repair bool, now time.Time, active Targets) (bool, error)
 	close(ctx context.Context) error
-	dial(ctx context.Context, source netip.Addr, target netip.AddrPort, lan string) (net.Conn, error)
+	dial(ctx context.Context, source netip.Addr, target netip.AddrPort, lan string, bound func(visitor netip.AddrPort) error) (net.Conn, error)
 }
 
 // Dialer owns the host claim, reverse routing and all dial sockets. Its methods
@@ -407,11 +413,29 @@ func (s *Dialer) dialTCP(ctx context.Context, source netip.Addr, a *attempt) (ne
 	if _, err := a.cfg.admit(source, a.cfg.DedicatedTCP, forwarded, a.targets); err != nil {
 		return nil, err
 	}
-	c, err := s.host.dial(ctx, source, a.target, a.lan)
-	if err != nil {
-		return nil, err
+	// Register each socket before its first packet. The runtime can replace
+	// a socket during a dial, the last one carries the connection.
+	var retire retireFlow
+	var replaced error
+	bound := func(visitor netip.AddrPort) error {
+		if retire != nil {
+			replaced = errors.Join(replaced, retire(nil))
+		}
+		var err error
+		retire, err = s.register(ctx, visitor, a)
+		return err
 	}
-	tracked, err := s.trackLAN(ctx, c, a)
+	if a.lan == "" {
+		bound = nil
+	}
+	c, err := s.host.dial(ctx, source, a.target, a.lan, bound)
+	if err != nil {
+		if retire != nil {
+			err = errors.Join(err, retire(nil))
+		}
+		return nil, errors.Join(err, replaced)
+	}
+	tracked, err := s.track(ctx, c, a, retire)
 	if err != nil {
 		return nil, err
 	}
@@ -508,26 +532,22 @@ func Open(ctx context.Context, cfg Config) (*Dialer, error) { return open(ctx, c
 func Recover(ctx context.Context, stateDir string) error { return recoverState(ctx, stateDir) }
 
 type flowRegistry interface {
-	remember(ctx context.Context, conn net.Conn, proto string, target netip.AddrPort) (retireFlow, error)
+	remember(ctx context.Context, visitor netip.AddrPort, proto string, target netip.AddrPort) (retireFlow, error)
 }
 
-func (s *Dialer) trackLAN(ctx context.Context, c net.Conn, a *attempt) (*sourceConn, error) {
-	tracked := &sourceConn{Conn: c, owner: s, endpoint: a.endpoint, lan: a.lan}
+// register announces a LAN flow to the packet filter.
+func (s *Dialer) register(ctx context.Context, visitor netip.AddrPort, a *attempt) (retireFlow, error) {
+	registry, ok := s.host.(flowRegistry)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return registry.remember(ctx, visitor, a.protocol, a.target)
+}
+
+func (s *Dialer) track(ctx context.Context, c net.Conn, a *attempt, retire retireFlow) (*sourceConn, error) {
+	tracked := &sourceConn{Conn: c, owner: s, endpoint: a.endpoint, lan: a.lan, retire: retire}
 	if a.protocol == udpProtocol {
 		tracked.udp = a.targets
-	}
-	if a.lan != "" {
-		registry, ok := s.host.(flowRegistry)
-		if !ok {
-			abort(c)
-			return nil, errors.ErrUnsupported
-		}
-		retire, err := registry.remember(ctx, c, a.protocol, a.target)
-		if err != nil {
-			abort(c)
-			return nil, err
-		}
-		tracked.retire = retire
 	}
 	s.mu.Lock()
 	err := s.validateAttempt(ctx, a)

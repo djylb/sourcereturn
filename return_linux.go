@@ -43,6 +43,7 @@ type linuxSourceHost struct {
 	mu      sync.Mutex
 	repairs netown.Budget
 	epoch   uint64
+	refused bool // the kernel lacks the transparent proxy expression
 	returnObjects
 
 	members    lanMembers
@@ -290,6 +291,9 @@ func (h *linuxSourceHost) inspectLive(ctx context.Context, repair bool, now time
 	}
 	if err != nil {
 		return false, err
+	}
+	if repair && h.misses(current) {
+		return true, h.assign(ctx, current)
 	}
 	return h.repair(ctx, current, repair, now)
 }

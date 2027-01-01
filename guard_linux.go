@@ -113,9 +113,7 @@ func (j *sourceJournal) batch(now sourceInspection, next *udpChange) (string, er
 		if e != nil {
 			return "", e
 		}
-		plan := j.plan(nil)
-		plan.cfg.DedicatedUDP = next.Targets
-		script += remove + plan.nftScript()
+		script += remove
 	}
 	return script, nil
 }
@@ -133,9 +131,9 @@ func (h *linuxSourceHost) updateNFT(ctx context.Context, now sourceInspection, n
 	h.state.Next = next
 	var applyErr error
 	if next.Live {
-		var batch strings.Builder
-		batch.WriteString(script)
-		applyErr = h.plan().applyTable(ctx, &batch)
+		plan := h.plan()
+		plan.cfg.DedicatedUDP = next.Targets
+		applyErr = plan.applyTable(ctx, script)
 	} else {
 		_, applyErr = netown.Command(ctx, script, "nft", "-f", "-")
 	}

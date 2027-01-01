@@ -98,10 +98,7 @@ func (h *linuxSourceHost) loadJournal(j sourceJournal) error {
 	}
 	h.setState(j)
 	for i, snapshot := range j.objects() {
-		if snapshot != "" && p.previous != nil && p.previous.owns(i, snapshot) {
-			continue
-		}
-		if snapshot != "" && (!j.wants(i) || !h.driver.owns(i, snapshot)) {
+		if snapshot != "" && !p.recorded(i, snapshot) && (!j.wants(i) || !h.driver.owns(i, snapshot)) {
 			return fmt.Errorf("%w: invalid owned object in journal", ErrInvalid)
 		}
 	}
@@ -110,6 +107,12 @@ func (h *linuxSourceHost) loadJournal(j sourceJournal) error {
 	}
 
 	return nil
+}
+
+// recorded accepts what a growth replaced, and the table of a version with
+// other rules. The cleanup still compares the host with this snapshot.
+func (p *ipSourceObjects) recorded(i int, snapshot string) bool {
+	return p.previous != nil && p.previous.owns(i, snapshot) || i == returnNFT && p.signed(snapshot)
 }
 
 func (r Resources) valid() bool {

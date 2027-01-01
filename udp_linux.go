@@ -74,7 +74,14 @@ func (s *Dialer) openUDP(ctx context.Context, visitor netip.AddrPort, a *attempt
 		_ = pc.Close()
 		return nil, ErrInvalid
 	}
-	tracked, err := s.trackLAN(ctx, socket, a)
+	var retire retireFlow
+	if lan != "" {
+		if retire, err = s.register(ctx, visitor, a); err != nil {
+			_ = socket.Close()
+			return nil, err
+		}
+	}
+	tracked, err := s.track(ctx, socket, a, retire)
 	if err != nil {
 		return nil, err
 	}

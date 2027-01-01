@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -58,8 +59,7 @@ func (e lanEndpoint) match(in bool) string {
 type lanStep int
 
 const (
-	guardLate lanStep = iota
-	guardReverse
+	guardReverse lanStep = iota
 	protectInput
 	protectOutput
 	restoreInput
@@ -71,26 +71,22 @@ func (p *ipSourceObjects) lanPlan(begin func(step lanStep), emit func(step lanSt
 	if len(p.cfg.Forwarded) == 0 {
 		return
 	}
-	for step := guardLate; step <= protectSource; step++ {
+	for step := guardReverse; step <= protectSource; step++ {
 		begin(step)
-		p.endpoints(func(e lanEndpoint) {
-			if step == guardLate && e.protocol != udpProtocol {
-				return
-			}
-			emit(step, e)
-		})
+		p.endpoints(func(e lanEndpoint) { emit(step, e) })
 	}
 }
 
-func (step lanStep) incoming() bool {
-	return step == guardLate || step == protectInput || step == restoreInput
-}
+func (step lanStep) incoming() bool { return step == protectInput || step == restoreInput }
 
+// The set holds a flow from before its first packet until its late packets
+// have passed. Every rule recognizes the packets of a flow by its complete
+// tuple alone. It needs neither a connection record, which an idle flow
+// loses, nor a lookup of the socket, which many gateways have no module for
+// and which finds no mark after close.
 func (p *ipSourceObjects) lanRules(chain func(string, string), rule func(string)) {
 	tag := fmt.Sprintf("%#x", p.cfg.lanMark())
-	socket := "socket transparent 1 socket mark " + tag
 	hooks := [...]struct{ name, hook string }{
-		guardLate:     {"late", "type filter hook prerouting priority -199"},
 		guardReverse:  {"reverse", "type filter hook forward priority -199"},
 		protectInput:  {"incoming", fmt.Sprintf("type nat hook prerouting priority %d", destinationPriority)},
 		protectOutput: {"outgoing", fmt.Sprintf("type nat hook output priority %d", destinationPriority)},
@@ -104,63 +100,90 @@ func (p *ipSourceObjects) lanRules(chain func(string, string), rule func(string)
 		if step.incoming() || step == guardReverse {
 			rule("ct status dnat return")
 		}
-		if step == restoreInput {
-			for _, f := range p.cfg.Forwarded {
-				for _, icmp := range []string{"icmp type { 3, 11, 12 }", "icmpv6 type { 1, 2, 3, 4 }"} {
-					rule(fmt.Sprintf("iifname %q %s %s meta mark set %s", f.Interface, icmp, socket, tag))
-				}
-			}
-		}
 	}, func(step lanStep, e lanEndpoint) {
 		family := nftFamily(e.target)
 		match := e.match(step.incoming())
-		if step.incoming() && e.protocol == udpProtocol {
-			match += e.key("d") + " @" + e.set + " "
+		if step.incoming() {
+			match += e.key("d")
+		} else {
+			match += e.key("s")
 		}
+		match += " @" + e.set + " "
 		switch step {
-		case guardLate:
-			rule(match + socket + " return")
-			rule(match + "drop")
 		case guardReverse:
-			rule(match + e.key("s") + " @" + e.set + " drop")
+			rule(match + "drop")
 		case protectInput, protectOutput:
-			// A transparent redirect between the early guard and the NAT
-			// dispatcher can replace the socket pointer. The guard already
-			// authenticated incoming datagrams against this exact set key.
-			if step != protectInput || e.protocol != udpProtocol {
-				match += socket + " "
-			}
 			rule(match + "dnat " + family + " to " + family + " daddr")
 		case restoreInput:
-			if e.protocol == udpProtocol {
-				// The early guard already verified the socket. A later interceptor
-				// may have assigned a different listener to this datagram.
-				rule(match + "tproxy " + family + " to " + family + " daddr meta mark set " + tag)
+			e.errorRules(func(line string) { rule(line + "meta mark set " + tag) })
+			if e.protocol == udpProtocol && !p.direct {
+				// A transparent proxy may have assigned its listener to the
+				// datagram. Only another assignment returns it. Without a
+				// socket of this flow the datagram is late.
+				rule(match + "tproxy " + family + " to " + family + " daddr meta mark set " + tag + " accept")
+				rule(match + "drop")
 			} else {
-				rule(match + socket + " meta mark set " + tag)
-				// FIN_WAIT2 and TIME_WAIT have no readable socket mark.
-				rule(match + e.key("d") + " @" + e.set + " socket transparent 1 meta mark set " + tag)
+				rule(match + "meta mark set " + tag)
 			}
 		case restoreOutput:
-			rule(fmt.Sprintf("%s daddr %s %s dport %d %s meta mark set %s", family, e.target.Addr(), e.protocol, e.target.Port(), socket, tag))
+			// An earlier mark may already have changed the interface.
+			_, match, _ = strings.Cut(match, fmt.Sprintf("%q ", e.device))
+			rule(match + "meta mark set " + tag)
 		case protectSource:
-			rule(match + "meta mark " + tag + " snat " + family + " to " + family + " saddr")
+			rule(match + "snat " + family + " to " + family + " saddr")
 		}
 	})
 }
 
+// An ICMP error quotes a packet of the flow, and its connection record is
+// that of the flow. The device may have sent the first packet of it.
+func (e lanEndpoint) errorRules(rule func(string)) {
+	family, icmp := nftFamily(e.target), "icmp type { 3, 11, 12 }"
+	if e.target.Addr().Is6() {
+		icmp = "icmpv6 type { 1, 2, 3, 4 }"
+	}
+	protocol := unix.IPPROTO_TCP
+	if e.protocol == udpProtocol {
+		protocol = unix.IPPROTO_UDP
+	}
+	for _, dir := range []string{"original", "reply"} {
+		rule(fmt.Sprintf("iifname %q %s ct protocol %d ct %s %s daddr %s ct %s proto-dst %d ct %s %s saddr . ct %s proto-src @%s ",
+			e.device, icmp, protocol, dir, family, e.target.Addr(), dir, e.target.Port(), dir, family, dir, e.set))
+	}
+}
+
 // Serialize the snapshot and its commit with member updates. Otherwise
 // a replacement could silently discard a just-admitted key.
-func (p *ipSourceObjects) applyTable(ctx context.Context, batch *strings.Builder) error {
+//
+// A kernel without the transparent proxy expression refuses the complete
+// batch and keeps the previous state. No other nftables rule can take a
+// datagram there, and the plan works without the expression.
+func (p *ipSourceObjects) applyTable(ctx context.Context, before string) error {
+	var keys strings.Builder
 	if p.members != nil && len(p.cfg.Forwarded) > 0 {
 		p.members.mu.Lock()
 		defer p.members.mu.Unlock()
-		if err := p.writeElements(ctx, p.members.keys, batch); err != nil {
+		if err := p.writeElements(ctx, p.members.keys, &keys); err != nil {
 			return err
 		}
 	}
-	_, err := netown.Command(ctx, batch.String(), "nft", "-f", "-")
+	err := p.writeTable(ctx, before, keys.String())
+	if err == nil || !p.assigns() || ctx.Err() != nil {
+		return err
+	}
+	plain := *p
+	plain.direct = true
+	return plain.writeTable(ctx, before, keys.String())
+}
+
+func (p *ipSourceObjects) writeTable(ctx context.Context, before, keys string) error {
+	_, err := netown.Command(ctx, before+p.nftScript()+keys, "nft", "-f", "-")
 	return err
+}
+
+// assigns reports whether the plan returns datagrams from another listener.
+func (p *ipSourceObjects) assigns() bool {
+	return !p.direct && slices.ContainsFunc(p.cfg.Forwarded, func(f Forwarded) bool { return len(f.UDP) > 0 })
 }
 
 func (p *ipSourceObjects) writeElements(ctx context.Context, keys flowKeys, batch *strings.Builder) error {
@@ -230,11 +253,7 @@ func (m *lanMembers) renew(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-func (h *linuxSourceHost) remember(ctx context.Context, conn net.Conn, proto string, target netip.AddrPort) (retireFlow, error) {
-	visitor, err := netip.ParseAddrPort(conn.LocalAddr().String())
-	if err != nil {
-		return nil, err
-	}
+func (h *linuxSourceHost) remember(ctx context.Context, visitor netip.AddrPort, proto string, target netip.AddrPort) (retireFlow, error) {
 	key := lanKey{endpoint{proto, target}, visitor}
 	m := &h.members
 	m.mu.Lock()
@@ -243,8 +262,8 @@ func (h *linuxSourceHost) remember(ctx context.Context, conn net.Conn, proto str
 		return nil, net.ErrClosed
 	}
 	lease := new(flowLease)
-	if err = m.plan.elements(ctx, flowKeys{key: lease}); err != nil {
-		return nil, err
+	if err := m.plan.elements(ctx, flowKeys{key: lease}); err != nil {
+		return nil, netown.Diagnostic("register LAN flow", err)
 	}
 	m.keys[key] = lease
 	return func(batch *flowBatch) error {

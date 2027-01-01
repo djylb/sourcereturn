@@ -98,7 +98,7 @@ func (*socketHost) inspectLive(context.Context, bool, time.Time, Targets) (bool,
 	return false, nil
 }
 func (h *socketHost) close(_ context.Context) error { h.closed = true; return nil }
-func (h *socketHost) dial(ctx context.Context, _ netip.Addr, _ netip.AddrPort, _ string) (net.Conn, error) {
+func (h *socketHost) dial(ctx context.Context, _ netip.Addr, _ netip.AddrPort, _ string, _ func(netip.AddrPort) error) (net.Conn, error) {
 	if h.peer == nil {
 		c, peer := net.Pipe()
 		h.peer = peer

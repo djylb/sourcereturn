@@ -51,6 +51,9 @@ func testTranslation(t *testing.T) {
 			t.Fatal(e)
 		}
 		mappedExchange(ctx, t, device, visitor, target, netip.AddrPortFrom(netip.MustParseAddr(routerAddresses()[i]), 8000).String())
+		// The same visitor and port reaches another port of the device.
+		other := netip.AddrPortFrom(target.Addr(), target.Port()+1)
+		mappedExchange(ctx, t, device, visitor, other, other.String()+","+netip.AddrPortFrom(src, mappedPort).String())
 		checkClose(t, f, nil)
 	}
 }

@@ -130,9 +130,7 @@ func (p *ipSourceObjects) add(ctx context.Context, i int, partial string, wrote 
 		if p.cfg.Firewall != "" {
 			return p.xtAction(ctx, xtAdd, nil)
 		}
-		var batch strings.Builder
-		batch.WriteString(p.nftScript())
-		return p.applyTable(ctx, &batch)
+		return p.applyTable(ctx, "")
 	}
 	return p.changeRouting(ctx, i, true, partial)
 }

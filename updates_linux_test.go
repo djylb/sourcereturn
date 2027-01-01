@@ -100,18 +100,18 @@ func testLeaseReuse(ctx context.Context, t *testing.T, d *Dialer, run func(strin
 	}
 	defer checkClose(t, f, nil)
 	var batch flowBatch
-	first, err := h.remember(ctx, f, udpProtocol, target)
+	first, err := h.remember(ctx, visitor, udpProtocol, target)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = first(&batch); err != nil {
 		t.Fatal(err)
 	}
-	second, err := h.remember(ctx, f, udpProtocol, target)
+	second, err := h.remember(ctx, visitor, udpProtocol, target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	latest, err := h.remember(ctx, f, udpProtocol, target)
+	latest, err := h.remember(ctx, visitor, udpProtocol, target)
 	if err != nil {
 		t.Fatal(err)
 	}

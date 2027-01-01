@@ -189,7 +189,7 @@ func testLANIdle(ctx context.Context, t *testing.T, d *Dialer, flow UDPFlow, run
 	}
 	expectByte(t, flow, 'U')
 	// Remove the only connection record to model an arbitrarily long idle.
-	run("conntrack", "-D", "-f", []string{"ipv4", "ipv6"}[i], "-p", "udp", "--orig-src", target.Addr().String(), "--sport", "9000")
+	run("conntrack", "-D", "-f", []string{ipv4Name, ipv6Name}[i], "-p", "udp", "--orig-src", target.Addr().String(), "--sport", "9000")
 	reloadLive(ctx, t, d, run, i)
 	if _, e = c.Write([]byte("I")); e != nil {
 		t.Fatal(e)

@@ -23,6 +23,7 @@ type inventory struct {
 	*netown.Inventory
 
 	blocked        map[endpoint]error
+	proxied        string // a rule that assigns packets to a transparent proxy
 	local, unicast [2]bool
 }
 
@@ -88,6 +89,9 @@ func (u *inventory) firewall(c Config, rule netown.RuleLine) {
 				}
 			}
 		}
+	}
+	if strings.Contains(strings.ToLower(line), "tproxy") {
+		u.proxied = who
 	}
 	u.selectLAN(c.lanOnly())
 	u.UseFirewall(rule)
