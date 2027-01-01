@@ -113,8 +113,16 @@ func MutationError(err error) error {
 const CommandTimeout = 4 * time.Second
 
 // Command runs one administration tool and returns its output. Names
-// outside the closed list of tools yield ErrInvalid.
+// outside the closed list of tools yield ErrInvalid. Under [WithListings] it
+// runs a listing of the rules once.
 func Command(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	if l, ok := ctx.Value(listingsKey{}).(*listings); ok {
+		return l.run(stdin, name, args, func() (string, error) { return command(ctx, stdin, name, args) })
+	}
+	return command(ctx, stdin, name, args)
+}
+
+func command(ctx context.Context, stdin, name string, args []string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, CommandTimeout)
 	defer cancel()
 	cmd := adminCommand(cctx, name)
@@ -138,8 +146,8 @@ func Command(ctx context.Context, stdin, name string, args ...string) (string, e
 // argv[0] because a distribution may use one multicall binary.
 func adminCommand(ctx context.Context, name string) *exec.Cmd {
 	switch name {
-	case "nft":
-		return exec.CommandContext(ctx, "nft")
+	case nftTool:
+		return exec.CommandContext(ctx, nftTool)
 	case "iptables-save":
 		return exec.CommandContext(ctx, "iptables-save")
 	case "iptables-restore":
