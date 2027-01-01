@@ -50,7 +50,8 @@ const (
 	ErrTargetConflict ReasonError = "target_conflict"
 	// ErrCleanupRequired means recorded state has to be recovered first.
 	ErrCleanupRequired ReasonError = "cleanup_required"
-	// ErrToolMissing means a firewall tool is not installed in a trusted path.
+	// ErrToolMissing means a firewall tool is not installed in a trusted path,
+	// or the kernel lacks the feature that the error names.
 	ErrToolMissing = netown.ErrToolMissing
 	// ErrPermissionDenied means the process lacks a capability.
 	ErrPermissionDenied = netown.ErrPermissionDenied

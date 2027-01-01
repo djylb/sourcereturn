@@ -114,13 +114,13 @@ func (p *ipSourceObjects) xtSets(ctx context.Context, cmd netlink.HeaderType) (i
 		switch {
 		case errors.Is(err, unix.ENOENT):
 			if cmd == setCreate {
-				result = e.setCommand(ctx, setCreate)
+				result = setSupport(e.setCommand(ctx, setCreate))
 				if result == nil {
 					p.acknowledge()
 				}
 			}
 		case err != nil:
-			result = errors.Join(result, netown.Diagnostic(e.set, err))
+			result = errors.Join(result, netown.Diagnostic(e.set, setSupport(err)))
 		default:
 			count++
 			if cmd == setDestroy {
@@ -142,6 +142,18 @@ func (p *ipSourceObjects) xtSets(ctx context.Context, cmd netlink.HeaderType) (i
 		}
 	})
 	return count, result
+}
+
+// setSupport names a kernel without ipset, or without its hash:ip,port type.
+// The kernel answers EINVAL for a subsystem that is not there.
+func setSupport(err error) error {
+	const unknownType = unix.Errno(4098) // IPSET_ERR_FIND_TYPE
+	for _, missing := range []error{unix.EPROTONOSUPPORT, unix.EINVAL, unknownType} {
+		if errors.Is(err, missing) {
+			return &CheckError{Reason: ErrToolMissing, Object: "kernel support for ipset " + setType, Err: err}
+		}
+	}
+	return err
 }
 
 func setWriteError(err error) error {

@@ -4,6 +4,7 @@ package sourcereturn
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -11,6 +12,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/djylb/sourcereturn/netown"
+
+	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
 )
 
 func testXT(t *testing.T, ns, suite string) {
@@ -88,4 +94,16 @@ func setupXT(t *testing.T, run func(string, ...string) string, suffix string) st
 		}
 	}
 	return dir
+}
+
+func TestMissingSetSupport(t *testing.T) {
+	for _, cause := range []error{unix.EPROTONOSUPPORT, unix.EINVAL, unix.Errno(4098)} {
+		err := netown.Diagnostic("set", setSupport(&netlink.OpError{Op: "receive", Err: cause}))
+		if !errors.Is(err, ErrToolMissing) || !errors.Is(err, cause) || !strings.Contains(err.Error(), "ipset") {
+			t.Errorf("%v: %v", cause, err)
+		}
+	}
+	if err := setSupport(unix.EPERM); !errors.Is(err, unix.EPERM) || errors.Is(err, ErrToolMissing) {
+		t.Errorf("another failure: %v", err)
+	}
 }
